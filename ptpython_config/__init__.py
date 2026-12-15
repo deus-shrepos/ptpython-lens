@@ -10,7 +10,7 @@ object and ``lens`` session the configuration exposes.  The CLI entry point is
 ``ptlens``.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__", "TraceSession", "TraceSettings", "Tracer", "TraceViewer",

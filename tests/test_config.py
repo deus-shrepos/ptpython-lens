@@ -112,6 +112,8 @@ def test_tracing_hooks_record_a_command(cfg, monkeypatch):
         trace = namespace["_trace"]
         assert [n.name for n in trace.nodes if n.name == "sq"] == ["sq"] * 3
         assert not any(n.filename == CONFIG for n in trace.nodes), "the config's own wrappers are not traced"
+        assert trace.compile_events, "ptpython's command compile is timed"
+        assert any(c.source_preview.startswith("sum(sq(i)") for c in trace.compile_events)
         assert repr(namespace["tracing"]).startswith("tracing: events mode; records calls")
         session = namespace["lens"]
         assert session.mode == "off", "record-next disarms itself after one command"

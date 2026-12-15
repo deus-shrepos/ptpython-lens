@@ -78,7 +78,7 @@ class TraceSession:
         for name in ("config.py", "trace_session.py", "trace_sampling.py",
                      "trace_store.py", "trace_cli.py", "trace_viewer.py",
                      "exception_viewer.py", "pretty.py", "trace_source.py",
-                     "pytest_plugin.py"):
+                     "trace_native.py", "pytest_plugin.py"):
             excluded.append(os.path.join(folder, name))
         self.tracer = R.Tracer(settings=settings, exclude_files=tuple(excluded))
         self.mode = "off"
@@ -256,6 +256,20 @@ class TraceSession:
 
     def exception_for(self, trace) -> BaseException | None:
         return self.store.exceptions.get(id(trace))
+
+    def attach_strace(self, path, trace=None, window: bool = True) -> int:
+        """Merge syscalls from a strace log into the latest trace.
+
+        Useful when ptpython itself was started under strace:
+        ``strace -f -ttt -T -yy -s 300 -o /tmp/lens.strace ptpython``.
+        The log is filtered to the trace's time window.
+        """
+        target = trace if trace is not None else self.last
+        if target is None:
+            raise RuntimeError("no trace to attach syscalls to")
+        native = _ensure("trace_native")
+        count = native.attach_strace(target, path, window=window)
+        return count
 
     def failed(self, trace=None) -> bool:
         trace = self.last if trace is None else trace

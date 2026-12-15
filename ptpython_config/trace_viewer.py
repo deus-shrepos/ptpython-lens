@@ -1,18 +1,20 @@
 """Full-screen viewer for a recorded trace (see trace_recorder.py).
 
-Views (number keys 1-9 and 0, or Tab):
+Views (number keys 1-9, 0 and !, or Tab):
 
 Summary   What happened, in sentences: result, concurrency, time, errors,
-          wait graph, marks, and an outline of calls.
+          wait graph, compile cost, marks, and an outline of calls.
 Tree      Every call nested under its caller with total and self time.
 Steps     The event replay with source, bytecode, stack, locals and tasks.
-Flow      A sequence diagram between objects, coroutines and tasks.
+Flow      A sequence diagram between objects, coroutines and tasks. Library
+          stubs are hidden by default (u); n/N jump between attribute changes.
 Objects   Attribute history and holders for your own objects.
 Timeline  Task/thread lanes, awaits, wait-for edges and overlap.
-Profile   Self and total time per function, sortable.
+Profile   Self and total time per function, sortable; compiler cost on top.
 Source    Per-line hit/time heat map of a whole file.
 Memory    Net allocations by line, with approximate values per task.
 Flame     Inclusive sampled stack tree from tracing.mode = "sample"/"both".
+OS        Audit actions and imported syscalls, with args, result and time.
 
 H is trace history, S is settings, v opens the value pager, B/a bookmark
 or note a step, m shows marked steps, : jumps to a step/time, / filters
@@ -140,11 +142,12 @@ STYLE = Style.from_dict(
 
 # The order is the order of the numbered tabs.  0 selects the tenth view.
 VIEWS = ("summary", "tree", "steps", "flow", "objects", "timeline", "profile",
-         "source", "memory", "flame")
+         "source", "memory", "flame", "os")
 VIEW_KEYS = {str(i + 1): name for i, name in enumerate(VIEWS[:9])}
 VIEW_KEYS["0"] = VIEWS[9]
+VIEW_KEYS["!"] = "os"
 PROFILE_SORTS = ("self", "total", "calls")
-FILTERABLE = ("tree", "steps", "flow", "objects", "profile", "memory")
+FILTERABLE = ("tree", "steps", "flow", "objects", "profile", "memory", "os")
 EIGHTHS = " ▏▎▍▌▋▊▉"
 
 
@@ -166,6 +169,8 @@ class _LocalSettings:
         self.memory = False
         self.include_libraries = False
         self.library_stubs = False
+        self.audit = False
+        self.audit_patterns = ()
         self.session = None
         self.c_calls = self.lines = self.bytecode = False
 
@@ -1190,6 +1195,12 @@ class TraceViewer:
         self.memory_rows = list(self.memory_all)
         self.memory_cursor = 0
         self.memory_top = 0
+        self.compile_events = sorted(
+            getattr(trace, "compile_events", ()), key=lambda c: c.dur_ns, reverse=True)
+        self.os_all = sorted(getattr(trace, "os_events", ()), key=lambda e: e.t_ns)
+        self.os_rows: list = []
+        self.os_cursor = 0
+        self.os_top = 0
         self.sampling_stats: list = []
         self.flame_rows: list[tuple[int, object]] = []
         self.flame_cursor = 0
@@ -1443,6 +1454,13 @@ class TraceViewer:
         self.memory_rows = [s for s in self.memory_all
                             if self._matches(s.filename, str(s.line))]
         self.memory_cursor = min(self.memory_cursor, max(len(self.memory_rows) - 1, 0))
+        # OS audit/syscall rows.
+        self.os_rows = [
+            event for event in self.os_all
+            if self._matches(event.source, event.name, event.args, event.result,
+                             event.thread or "")
+        ]
+        self.os_cursor = min(self.os_cursor, max(len(self.os_rows) - 1, 0))
         # Tree: matching calls plus their ancestors.
         if self.filter_text:
             keep: set[int] = set()
@@ -1561,7 +1579,8 @@ class TraceViewer:
         key_for = {name: key for key, name in VIEW_KEYS.items()}
         for name in VIEWS:
             style = "class:tab.active" if name == self.view and not self.show_help else "class:tab"
-            out.append((style, f" {key_for[name]} {name.capitalize()} "))
+            title = "OS" if name == "os" else name.capitalize()
+            out.append((style, f" {key_for[name]} {title} "))
         if self.trace.sampling is not None:
             out.append(("class:dim", f"  {self.trace.sampling.count} samples"))
         if self.filter_text:
@@ -1588,7 +1607,7 @@ class TraceViewer:
 
     def _footer(self) -> StyleAndTextTuples:
         if self.show_settings:
-            return [("", " c l b m u record levels   p mode   i focus   w watch   t tracepoint   o stop   a suppress   d delete   j/k move   S q Esc close")]
+            return [("", " c l b m u A record levels   p mode   i focus   w watch   t tracepoint   o stop   a suppress   d delete   j/k move   S q Esc close")]
         if self.show_help:
             return [("", " ? q Esc close help")]
         if self.show_history:
@@ -1611,6 +1630,7 @@ class TraceViewer:
             "source": "j/k line  [ ] file  Enter steps at line  o open value",
             "memory": "j/k allocation  Enter source line",
             "flame": "j/k frame  details on the right",
+            "os": "j/k event  Enter nearest Python step",
         }[self.view]
         if self.view in ("steps", "flow"):
             keys += "  c s b C calls/lines/bytecode  . , event kind"
@@ -1664,6 +1684,7 @@ class TraceViewer:
             "source": self._source_pane,
             "memory": self._memory_lines,
             "flame": self._flame_lines,
+            "os": self._os_lines,
         }.get(self.view, lambda: [])()
 
     def _right_pane(self) -> StyleAndTextTuples:
@@ -1678,6 +1699,7 @@ class TraceViewer:
             "source": self._source_details,
             "memory": self._memory_details,
             "flame": self._flame_details,
+            "os": self._os_details,
         }.get(self.view, lambda: [])()
 
     # ============================================================== help
@@ -1686,7 +1708,7 @@ class TraceViewer:
         st = self.settings
         rows: list[tuple[str, object]] = [
             ("c_calls", True), ("lines", True), ("bytecode", True), ("memory", True),
-            ("library_stubs", True), ("mode", True),
+            ("library_stubs", True), ("audit", True), ("mode", True),
         ]
         for pattern in getattr(st, "focus", ()):
             rows.append(("focus", pattern))
@@ -1713,17 +1735,19 @@ class TraceViewer:
         ]
         for k, (kind, value) in enumerate(rows):
             selected = k == self.settings_cursor
-            if kind in ("c_calls", "lines", "bytecode", "memory", "library_stubs"):
+            if kind in ("c_calls", "lines", "bytecode", "memory", "library_stubs", "audit"):
                 key = {"c_calls": "c", "lines": "l", "bytecode": "b", "memory": "m",
-                       "library_stubs": "u"}[kind]
+                       "library_stubs": "u", "audit": "A"}[kind]
                 labels = {"c_calls": "C calls", "lines": "lines", "bytecode": "bytecode",
-                          "memory": "memory", "library_stubs": "lib stubs"}
+                          "memory": "memory", "library_stubs": "lib stubs",
+                          "audit": "OS audit"}
                 what = {
                     "c_calls": "calls into C code with time",
                     "lines": "every statement, with locals; attribute changes per statement",
                     "bytecode": "every instruction executed (very detailed, slow)",
                     "memory": "net Python allocations (tracemalloc), shown in the Memory view",
                     "library_stubs": "library call/return boundaries; i then focuses a module",
+                    "audit": "Python-visible OS actions (open, sockets, subprocess, ...)",
                 }[kind]
                 on = bool(getattr(st, kind))
                 note = "  (in this trace)" if labels[kind] in recorded else ""
@@ -1770,7 +1794,7 @@ class TraceViewer:
         out.append(("class:title", " Add\n"))
         out.append(("class:dim",
                     "   i focus module/package   w watch expression   t tracepoint   o stop condition\n"
-                    "   a suppress pattern       c/l/b/m/u record levels\n"))
+                    "   a suppress pattern       c/l/b/m/u/A record levels\n"))
         out.append(("class:dim",
                     "   Suppress patterns: a function's qualified name (Kernel.handle, *.event) or\n"
                     "   a statement's location (tinyloop.py:42, <repl-3>:5). A suppressed call still\n"
@@ -1839,6 +1863,10 @@ class TraceViewer:
                 line = e.lines[-1] if e.lines else 0
                 if node.filename == stat.filename and line == stat.line:
                     return i
+        if self.view == "os" and self.os_rows:
+            event = self.os_rows[self.os_cursor]
+            if 0 <= event.step < len(self.trace.events):
+                return event.step
         return None
 
     def _activate_view(self, name: str) -> None:
@@ -2137,6 +2165,15 @@ class TraceViewer:
             para(("class:wait", f"Thread wait observed: {w.waiter} in {w.function} "
                   f"for {duration(w.end_ns - w.start_ns)} while "
                   f"{', '.join(w.threads[:3])} ran {plural(w.events, 'step')}."))
+        if self.compile_events:
+            total_compile = sum(c.dur_ns for c in self.compile_events)
+            para(("class:name", f"Bytecode generation: {plural(len(self.compile_events), 'compile')}, "
+                  f"{duration(total_compile)}."))
+        if self.os_all:
+            audit_count = sum(1 for o in self.os_all if o.source == "audit")
+            syscall_count = sum(1 for o in self.os_all if o.source == "syscall")
+            para(("", f"OS events: {plural(audit_count, 'audit action')}, "
+                      f"{plural(syscall_count, 'syscall')}."))
         if t.suppressed:
             listed = ", ".join(f"{p} ({plural(n, 'call')})" for p, n in t.suppressed.items())
             para(("class:hidden", f"Suppressed while recording: {listed}."))
@@ -2192,6 +2229,28 @@ class TraceViewer:
                 ("class:dim", f"  {f.plain_location}" if f.plain_location else ""),
             ])
         lines.append([("class:dim", "   Own time only: time in a function's own code, not in traced functions it called.")])
+
+        # -- bytecode generation cost
+        if self.compile_events:
+            heading("Bytecode generation")
+            total_compile = sum(c.dur_ns for c in self.compile_events)
+            overall = max(t.duration_ns, self.span_ns, 1)
+            para(("", f"{plural(len(self.compile_events), 'compile')} took "
+                      f"{duration(total_compile)} ({percent(total_compile, overall)} of the run), "
+                      f"average {duration(total_compile // len(self.compile_events))}."))
+            for c in self.compile_events[:6]:
+                outcome = f"  failed: {c.failed}" if c.failed else ""
+                lines.append([
+                    ("class:time", f"   {duration(c.dur_ns):>10}  "),
+                    ("class:name", fit(c.source_preview or "(no preview)", 38)),
+                    ("class:dim", f"  {c.filename} [{c.mode}] "
+                                  f"{c.source_chars} chars → {c.bytecode_size} B bytecode"),
+                    ("class:error", outcome),
+                ])
+            if len(self.compile_events) > 6:
+                lines.append([("class:dim", f"   ... {len(self.compile_events) - 6} more compilations")])
+            lines.append([("class:dim", "   Compilation happens in CPython's compiler; it is not a traced "
+                                         "Python call, so it is listed separately from the profile.")])
 
         # -- errors
         if self.errors:
@@ -2812,12 +2871,16 @@ class TraceViewer:
         fixed = 1 + 10 + 7 + 6 + 10 + 7 + 2
         loc_w = min(max([len("defined")] + [len(f.location) for f in rows]), 16)
         name_w = min(max([len("function")] + [len(f.name) for f in rows]), max(width - fixed - loc_w - 2, 12))
-        out: StyleAndTextTuples = [
-            ("class:colhead", f" {'self':>9} {'self %':>13} {'total':>9} {'calls':>6}  "
-                              f"{fit('function', name_w)}  {'defined'}".ljust(width)),
-            ("", "\n"),
-        ]
-        height = self._body_height() - 1
+        out: StyleAndTextTuples = []
+        if self.compile_events:
+            total_compile = sum(c.dur_ns for c in self.compile_events)
+            out.append(("class:dim",
+                        f" bytecode generation: {plural(len(self.compile_events), 'compile')}, "
+                        f"{duration(total_compile)} total (see Summary)\n"))
+        out.append(("class:colhead", f" {'self':>9} {'self %':>13} {'total':>9} {'calls':>6}  "
+                                      f"{fit('function', name_w)}  {'defined'}".ljust(width)))
+        out.append(("", "\n"))
+        height = self._body_height() - 1 - (1 if self.compile_events else 0)
         self.profile_top = _ensure_visible(self.profile_cursor, self.profile_top, height)
         for i in range(self.profile_top, min(self.profile_top + height, len(rows))):
             f = rows[i]
@@ -3036,6 +3099,79 @@ class TraceViewer:
         out.append(("class:dim", "  tracemalloc attributes allocations to the line that made them.\n"
                                  "  This is net growth, not total allocation volume. Task figures are\n"
                                  "  sampled at outermost suspensions and are approximate.\n"))
+        return out
+
+    # ========================================================= OS events
+
+    def _os_lines(self) -> StyleAndTextTuples:
+        if not self.os_all:
+            return [("class:dim", " No OS events were recorded.\n"
+                                  " Set tracing.audit = True before recording, or attach a strace log\n"
+                                  " with lens.attach_strace('/tmp/syscall.log').\n")]
+        width = self._left_width()
+        height = self._body_height() - 1
+        self.os_cursor = max(0, min(self.os_cursor, max(len(self.os_rows) - 1, 0)))
+        self.os_top = _ensure_visible(self.os_cursor, self.os_top, height)
+        out: StyleAndTextTuples = [
+            ("class:colhead",
+             f" {'time':>9} {'kind':<8} {'thread':<10} {'duration':>9} "
+             f"{'event / syscall':<22} args".ljust(width) + "\n"),
+        ]
+        for r in range(self.os_top, min(self.os_top + height, len(self.os_rows))):
+            event = self.os_rows[r]
+            thread = event.thread.rsplit("#", 1)[-1] if event.thread else ""
+            thread = thread[-10:]
+            src = "syscall" if event.source == "syscall" else "audit"
+            dur = duration(event.dur_ns) if event.dur_ns is not None else ""
+            line: StyleAndTextTuples = [
+                ("class:time", f" {self._at(event.t_ns):>9} "),
+                ("class:wait" if src == "syscall" else "class:kind.ccall",
+                 f"{src:<8}"),
+                ("class:dim", f" {fit(thread, 10)} "),
+                ("class:time", f"{dur:>9} "),
+                ("class:name", f"{fit(event.name, 22)} "),
+                ("", fit(event.args, max(width - 66, 12)).rstrip()),
+            ]
+            if r == self.os_cursor:
+                line = [(f"{style} class:sel", text) for style, text in line]
+            out.extend(line)
+            out.append(("", "\n"))
+        return out
+
+    def _os_details(self) -> StyleAndTextTuples:
+        if not self.os_rows:
+            return []
+        event = self.os_rows[self.os_cursor]
+        out: StyleAndTextTuples = [("class:title", f" {event.name}\n\n")]
+        kv = lambda k, *v: self._kv(out, k, *v)  # noqa: E731
+        kv("source", ("", event.source))
+        kv("time", ("", self._at(event.t_ns)))
+        if event.thread:
+            kv("thread", ("", event.thread))
+        if event.dur_ns is not None:
+            kv("duration", ("", duration(event.dur_ns)))
+        out.append(("", "\n"))
+        out.append(("class:label", "  args\n"))
+        for line in _wrap(event.args or "(none)", max(self._size().columns - self._left_width() - 8, 20)):
+            out.append(("", f"  {line}\n"))
+        if event.result:
+            out.append(("", "\n"))
+            out.append(("class:label", "  result\n"))
+            for line in _wrap(event.result, max(self._size().columns - self._left_width() - 8, 20)):
+                out.append(("class:value", f"  {line}\n"))
+        if event.step >= 0 and event.step < len(self.trace.events):
+            step = self.trace.events[event.step]
+            node = self.trace.nodes[step.node]
+            out.append(("", "\n"))
+            kv("python", ("class:dim", f"nearest step {event.step + 1}: {node.name}"))
+            lines = linecache.getlines(node.filename)
+            line_no = step.lines[-1] if step.lines else 0
+            if 0 < line_no <= len(lines):
+                out.append(("class:current", f"  {lines[line_no - 1].strip()}\n"))
+            out.append(("class:dim", "  Enter jumps to that Python step\n"))
+        out.append(("", "\n"))
+        out.append(("class:dim", "  audit rows are Python-visible OS actions (sys.addaudithook);\n"
+                                 "  syscall rows come from an imported strace log.\n"))
         return out
 
     # ======================================================== flame / sample
@@ -3789,6 +3925,10 @@ class TraceViewer:
         def _(event):
             toggle_level("library_stubs")
 
+        @sett.add("A")
+        def _(event):
+            toggle_level("audit")
+
         @sett.add("p")
         def _(event):
             modes = ("events", "both", "sample")
@@ -4447,6 +4587,23 @@ class TraceViewer:
         add_list_moves(fm, lambda: self.flame_cursor,
                        lambda v: setattr(self, "flame_cursor", v),
                        lambda: len(self.flame_rows))
+
+        # -- OS audit / syscall view
+        osk = per_view["os"]
+        add_list_moves(osk, lambda: self.os_cursor,
+                       lambda v: setattr(self, "os_cursor", v),
+                       lambda: len(self.os_rows))
+
+        @osk.add("enter")
+        def _(event):
+            if not self.os_rows:
+                return
+            item = self.os_rows[self.os_cursor]
+            if 0 <= item.step < len(self.trace.events):
+                self._goto_event(item.step)
+                self.view = "steps"
+            else:
+                self.message = "this OS event has no nearby Python step"
 
         searching = Condition(lambda: self.searching)
         return merge_key_bindings(

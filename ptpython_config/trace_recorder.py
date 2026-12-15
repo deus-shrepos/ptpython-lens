@@ -33,11 +33,15 @@ Limitations
   - Stop conditions stop the recording, not the traced program.
   - A tracepoint with action "pause" enters pdb in a TTY (or a custom
     pause_handler); it blocks the traced program while at the prompt.
+  - Compile timing wraps builtins.compile while the event tracer is active;
+    os audit is Python-visible actions, not raw syscalls (import a strace log
+    with trace_native.py for those).
 """
 
 from __future__ import annotations
 
 import ast
+import builtins
 import dis
 import fnmatch
 import importlib.util
@@ -56,9 +60,10 @@ from dataclasses import dataclass, field
 from types import CodeType, FrameType, FunctionType, MethodType
 
 __all__ = [
-    "TraceSettings", "TracePoint", "MemoryStat", "MemoryReport", "Change", "Event",
-    "Node", "Participant", "TaskState", "Trace", "Tracer", "SUPPORTED",
-    "is_repl_filename", "safe_repr", "compile_condition", "safe_eval",
+    "TraceSettings", "TracePoint", "MemoryStat", "MemoryReport", "CompileEvent",
+    "OsEvent", "Change", "Event", "Node", "Participant", "TaskState", "Trace",
+    "Tracer", "SUPPORTED", "is_repl_filename", "safe_repr", "compile_condition",
+    "safe_eval", "DEFAULT_AUDIT_PATTERNS",
 ]
 
 SUPPORTED = sys.version_info >= (3, 12)
@@ -294,6 +299,71 @@ class MemoryReport:
     by_task: dict[str, int] = field(default_factory=dict)
 
 
+DEFAULT_AUDIT_PATTERNS = (
+    "open", "os.*", "shutil.*", "tempfile.*", "subprocess.Popen", "socket.*",
+    "http.client.connect", "urllib.Request", "ctypes.*", "winreg.*",
+    "msvcrt.*", "syslog.*", "webbrowser.*",
+)
+
+# sys.addaudithook cannot be undone.  Install one dispatcher for the whole
+# process; it only forwards while a Tracer is active and opt-in audit is on.
+_AUDIT_HOOK_INSTALLED = False
+_AUDIT_TRACER = None
+
+
+def _audit_hook(event, args) -> None:
+    tracer = _AUDIT_TRACER
+    if tracer is not None:
+        try:
+            tracer._on_audit(event, args)
+        except Exception:
+            # An audit hook runs underneath arbitrary interpreter operations
+            # and must never break the interpreter or the traced program.
+            pass
+
+
+def _ensure_audit_hook() -> None:
+    global _AUDIT_HOOK_INSTALLED
+    if not _AUDIT_HOOK_INSTALLED:
+        sys.addaudithook(_audit_hook)
+        _AUDIT_HOOK_INSTALLED = True
+
+
+@dataclass(slots=True)
+class CompileEvent:
+    """One call to compile() while the recorder was active."""
+
+    t_ns: int
+    dur_ns: int
+    filename: str
+    mode: str
+    source_chars: int
+    source_preview: str
+    bytecode_size: int
+    thread: str
+    failed: str | None = None
+
+
+@dataclass(slots=True)
+class OsEvent:
+    """A Python-visible OS action (audit) or an imported native syscall.
+
+    source is "audit" for sys.addaudithook events and "syscall" for events
+    imported from strace/perf/bpftrace. Times use the trace's monotonic
+    perf_counter_ns clock.
+    """
+
+    t_ns: int
+    source: str
+    name: str
+    args: str
+    result: str = ""
+    dur_ns: int | None = None
+    thread: str = ""
+    node: int = -1  # Python call node active when seen, when known
+    step: int = -1  # Python event index when seen/nearest, when known
+
+
 class TraceSettings:
     """What to record. One instance is shared by the REPL, the recorder and
     the viewer, so a suppression added in the viewer applies to the next
@@ -314,7 +384,8 @@ class TraceSettings:
                  focus=(), watchpoints=(), tracepoints=(), stop_conditions=(),
                  mode: str = "events", memory: bool = False,
                  sample_interval_ms: float = 5.0, include_libraries: bool = False,
-                 library_stubs: bool = False) -> None:
+                 library_stubs: bool = False, audit: bool = False,
+                 audit_patterns=None) -> None:
         self.c_calls = c_calls
         self.lines = lines
         self.bytecode = bytecode
@@ -340,6 +411,12 @@ class TraceSettings:
         # Record library calls as call/return stubs without line-level work;
         # the viewer can then focus a selected library module for the next run.
         self.library_stubs = library_stubs
+        # Python-visible OS-facing audited actions (sys.addaudithook).
+        self.audit = audit
+        self.audit_patterns: tuple[str, ...] = (
+            tuple(audit_patterns) if audit_patterns is not None
+            else DEFAULT_AUDIT_PATTERNS
+        )
         # Set by the REPL/session that owns this settings object, so
         # `with tracing.record():` works at the prompt.
         self.session = None
@@ -399,7 +476,8 @@ class TraceSettings:
     def levels(self) -> tuple[str, ...]:
         return ("calls",) + tuple(
             name for name, on in (("C calls", self.c_calls), ("lines", self.lines),
-                                  ("bytecode", self.bytecode), ("memory", self.memory)) if on
+                                  ("bytecode", self.bytecode), ("memory", self.memory),
+                                  ("OS audit", self.audit)) if on
         )
 
     def function_rule(self, qualname: str) -> str | None:
@@ -424,6 +502,8 @@ class TraceSettings:
         on = ", ".join(self.levels())
         sup = ", ".join(self.suppress) or "nothing"
         bits = [f"tracing: {self.mode} mode; records {on}; suppresses {sup}"]
+        if self.audit:
+            bits.append("  audit: " + ", ".join(self.audit_patterns))
         if self.focus:
             bits.append("  focus: " + ", ".join(self.focus))
         if self.watchpoints:
@@ -434,7 +514,7 @@ class TraceSettings:
                 for t in self.tracepoints))
         if self.stop_conditions:
             bits.append("  stop when: " + "; ".join(self.stop_conditions))
-        bits.append("  set: tracing.c_calls / lines / bytecode / memory / mode = ...")
+        bits.append("  set: tracing.c_calls / lines / bytecode / memory / audit / mode = ...")
         bits.append("  tracing.add(...), tracing.add_watch(...), tracing.tracepoint(...), "
                     "tracing.focus_on(...), or S in the F7 viewer")
         return "\n".join(bits)
@@ -592,6 +672,11 @@ class Trace:
     # Source text for pseudo-files such as <repl-3>; real files are read from
     # disk.  Saved so a trace opened in a later process still shows its source.
     sources: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    compile_events: list[CompileEvent] = field(default_factory=list)
+    os_events: list[OsEvent] = field(default_factory=list)
+    # Wall-clock ns at start; used to align external syscall traces with the
+    # monotonic perf_counter_ns clock used by the Python events.
+    wall_start_ns: int = 0
 
     @property
     def duration_ns(self) -> int:
@@ -908,6 +993,10 @@ class Tracer:
         self._rule_errors = 0
         self._stop_reason: str | None = None
         self._threads: list[str] = []
+        self._compile_events: list[CompileEvent] = []
+        self._os_events: list[OsEvent] = []
+        self._compile_original = None
+        self._compile_wrapper = None
         # Settings are copied so changes during a recording apply to the next.
         st = self.settings
         self._rules = TraceSettings(
@@ -916,6 +1005,8 @@ class Tracer:
             st.mode, st.memory, st.sample_interval_ms,
             getattr(st, "include_libraries", False),
             getattr(st, "library_stubs", False),
+            getattr(st, "audit", False),
+            getattr(st, "audit_patterns", DEFAULT_AUDIT_PATTERNS),
         )
         if force_lines:
             self._rules.lines = True
@@ -941,6 +1032,7 @@ class Tracer:
             for t in self._rules.tracepoints if t.condition
         }
         self._start_ns = time.perf_counter_ns()
+        self._wall_start_ns = time.time_ns()
         # Memory recording must start before monitoring does so its own
         # allocations (and the snapshot below) are not part of the command.
         self._memory_started = False
@@ -985,6 +1077,101 @@ class Tracer:
         mon.restart_events()
         self._started = self._active = True
         mon.set_events(self._tool_id, sum(callbacks))
+        self._install_compile_timer()
+        if self._rules.audit:
+            global _AUDIT_TRACER
+            _ensure_audit_hook()
+            _AUDIT_TRACER = self
+
+    # -- compile() cost and audit-hook OS events
+
+    def _install_compile_timer(self) -> None:
+        original = builtins.compile
+        self._compile_original = original
+
+        def timed_compile(*args, **kwargs):
+            start = time.perf_counter_ns()
+            try:
+                code = original(*args, **kwargs)
+            except BaseException as exc:
+                self._record_compile(args, kwargs, start, None, exc)
+                raise
+            self._record_compile(args, kwargs, start, code, None)
+            return code
+
+        self._compile_wrapper = timed_compile
+        builtins.compile = timed_compile
+
+    def _restore_compile_timer(self) -> None:
+        if self._compile_original is not None and builtins.compile is self._compile_wrapper:
+            builtins.compile = self._compile_original
+        self._compile_original = None
+        self._compile_wrapper = None
+
+    def _record_compile(self, args, kwargs, start, code, error) -> None:
+        if not self._active or getattr(self._busy_local, "busy", False):
+            return
+        try:
+            source = args[0] if args else kwargs.get("source", "")
+            filename = args[1] if len(args) > 1 else kwargs.get("filename", "")
+            mode = args[2] if len(args) > 2 else kwargs.get("mode", "")
+            if isinstance(source, str):
+                chars = len(source)
+                preview = (source.strip().splitlines() or [""])[0][:100]
+            else:
+                chars = 0
+                preview = f"<{type(source).__name__}>"
+            bytecode_size = len(code.co_code) if isinstance(code, CodeType) else 0
+            dur = time.perf_counter_ns() - start
+            record = CompileEvent(
+                t_ns=start, dur_ns=dur, filename=str(filename), mode=str(mode),
+                source_chars=chars, source_preview=preview,
+                bytecode_size=bytecode_size, thread=self._remember_thread(),
+                failed=format_exception(error) if error is not None else None,
+            )
+            with self._lock:
+                if self._active:
+                    self._compile_events.append(record)
+        except Exception:
+            self._errors += 1
+
+    def _on_audit(self, event, args) -> None:
+        if not self._active or getattr(self._busy_local, "busy", False):
+            return
+        patterns = self._rules.audit_patterns
+        if not any(fnmatch.fnmatchcase(event, p) for p in patterns):
+            return
+        with self._lock:
+            if not self._active or getattr(self._busy_local, "busy", False):
+                return
+            self._busy_local.busy = True
+            try:
+                f = sys._getframe(1)
+                node_id = -1
+                while f is not None:
+                    nid = self._frame_node.get(f)
+                    if nid is not None:
+                        node_id = nid
+                        break
+                    f = f.f_back
+                if node_id < 0:
+                    return
+                parts = []
+                for value in args:
+                    try:
+                        parts.append(safe_repr(value))
+                    except Exception:
+                        parts.append("<unrepresentable>")
+                self._os_events.append(OsEvent(
+                    t_ns=time.perf_counter_ns(), source="audit", name=event,
+                    args=", ".join(parts),
+                    thread=self._remember_thread(), node=node_id,
+                    step=max(len(self._events) - 1, -1),
+                ))
+            except Exception:
+                self._errors += 1
+            finally:
+                self._busy_local.busy = False
 
     def stop(self) -> Trace:
         # Other threads may still be inside callbacks when the command thread
@@ -1044,6 +1231,9 @@ class Tracer:
             threads=tuple(self._threads),
             memory=memory,
             sources=sources,
+            compile_events=list(self._compile_events),
+            os_events=list(self._os_events),
+            wall_start_ns=self._wall_start_ns,
         )
         self._supp_frames = set()
         self._c_stacks = {}
@@ -1066,7 +1256,11 @@ class Tracer:
         raise RuntimeError("no free sys.monitoring tool id (another profiler?)")
 
     def _release(self) -> None:
+        global _AUDIT_TRACER
         self._started = self._active = False
+        if _AUDIT_TRACER is self:
+            _AUDIT_TRACER = None
+        self._restore_compile_timer()
         if self._tool_id is None:
             return
         mon = sys.monitoring

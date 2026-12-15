@@ -163,6 +163,20 @@ def trace_to_dict(trace) -> dict:
         "bookmarks": list(trace.bookmarks),
         "notes": {str(k): v for k, v in trace.notes.items()},
         "sources": {name: list(lines) for name, lines in getattr(trace, "sources", {}).items()},
+        "compile_events": [
+            {"t_ns": c.t_ns, "dur_ns": c.dur_ns, "filename": c.filename,
+             "mode": c.mode, "source_chars": c.source_chars,
+             "source_preview": c.source_preview, "bytecode_size": c.bytecode_size,
+             "thread": c.thread, "failed": c.failed}
+            for c in getattr(trace, "compile_events", ())
+        ],
+        "os_events": [
+            {"t_ns": o.t_ns, "source": o.source, "name": o.name, "args": o.args,
+             "result": o.result, "dur_ns": o.dur_ns, "thread": o.thread,
+             "node": o.node, "step": o.step}
+            for o in getattr(trace, "os_events", ())
+        ],
+        "wall_start_ns": getattr(trace, "wall_start_ns", 0),
     }
 
 
@@ -238,6 +252,17 @@ def trace_from_dict(data: dict):
         bookmarks=tuple(inner.get("bookmarks", ())),
         notes={int(k): v for k, v in inner.get("notes", {}).items()},
         sources={name: tuple(lines) for name, lines in inner.get("sources", {}).items()},
+        compile_events=[R.CompileEvent(
+            c["t_ns"], c["dur_ns"], c["filename"], c.get("mode", ""),
+            c.get("source_chars", 0), c.get("source_preview", ""),
+            c.get("bytecode_size", 0), c.get("thread", ""), c.get("failed"),
+        ) for c in inner.get("compile_events", ())],
+        os_events=[R.OsEvent(
+            o["t_ns"], o.get("source", ""), o["name"], o.get("args", ""),
+            o.get("result", ""), o.get("dur_ns"), o.get("thread", ""),
+            o.get("node", -1), o.get("step", -1),
+        ) for o in inner.get("os_events", ())],
+        wall_start_ns=inner.get("wall_start_ns", 0),
     )
     # A <repl-N> file no longer exists on disk in a new process; make its
     # saved source available to linecache (tracebacks, viewers and exports).
@@ -589,7 +614,19 @@ def export_html(trace, path: str | os.PathLike, label: str | None = None) -> str
         sampling_rows = [(s.name, s.self_samples, s.self_ns / 1e6, s.total_samples, s.location)
                          for s in _sibling("trace_sampling").summarize_samples(t.sampling)]
     walk_rows = _walkthrough(t)
+    compile_rows = [
+        (c.filename, c.mode, c.dur_ns / 1e6, c.source_chars, c.bytecode_size,
+         c.failed or "", c.source_preview)
+        for c in sorted(getattr(t, "compile_events", ()), key=lambda c: c.dur_ns, reverse=True)
+    ]
+    os_rows = [
+        (f"{(o.t_ns - t.start_ns) / 1e6:.2f}", o.source, o.thread, o.name,
+         o.args, o.result, f"{o.dur_ns / 1e6:.2f}" if o.dur_ns is not None else "",
+         o.step + 1 if o.step >= 0 else "")
+        for o in sorted(getattr(t, "os_events", ()), key=lambda o: o.t_ns)
+    ]
     tasks_text = ", ".join(sorted({n.task for n in t.nodes if n.task})) or "-"
+    compile_total = sum(c.dur_ns for c in getattr(t, "compile_events", ()))
     summary = f"""
       <p><b>{_esc(command)}</b></p>
       <p>{len(t.nodes)} calls, {len(t.events)} steps,
@@ -597,6 +634,9 @@ def export_html(trace, path: str | os.PathLike, label: str | None = None) -> str
       tasks: {_esc(tasks_text)}</p>
       <p>Stop reason: {_esc(t.stop_reason or 'none')}. Truncated: {t.truncated}.
       Internal errors: {t.internal_errors}. Watches: {_esc(', '.join(t.watches) or 'none')}.</p>
+      <p>Bytecode generation: {len(getattr(t, 'compile_events', ()))} compile(s),
+      {compile_total / 1e6:.2f} ms.</p>
+      <p>OS events: {len(os_rows)} (audit and imported syscalls).</p>
     """
     tabs = {
         "Summary": summary,
@@ -608,6 +648,8 @@ def export_html(trace, path: str | os.PathLike, label: str | None = None) -> str
         "Profile": _html_table(["function", "calls", "self ms", "total ms", "location"], prof_rows),
         "Memory": _html_table(["file", "line", "bytes", "count"], mem_rows),
         "Sampling": _html_table(["function", "self samples", "self ms", "total samples", "location"], sampling_rows),
+        "Compile": _html_table(["file", "mode", "ms", "chars", "bytecode bytes", "error", "preview"], compile_rows),
+        "OS": _html_table(["ms", "kind", "thread", "name", "args", "result", "ms", "nearest step"], os_rows),
         "Walkthrough": _html_table(["step", "function", "location", "source", "value", "note"], walk_rows),
     }
     buttons = "".join(f"<button data-tab='{_esc(name)}'>{_esc(name)}</button>" for name in tabs)
@@ -674,6 +716,26 @@ def export_markdown(trace, path: str | os.PathLike, label: str | None = None) ->
     out += ["", "## Profile", "", "| function | calls | self ms | total ms |", "|---|---:|---:|---:|"]
     for f in sorted(profile.functions, key=lambda f: f.self_ns, reverse=True):
         out.append(f"| {f.name} | {f.calls} | {f.self_ns / 1e6:.2f} | {f.total_ns / 1e6:.2f} |")
+    compiles = sorted(getattr(t, "compile_events", ()), key=lambda c: c.dur_ns, reverse=True)
+    if compiles:
+        total = sum(c.dur_ns for c in compiles)
+        out += ["", "## Bytecode generation", "",
+                f"{len(compiles)} compile(s), {total / 1e6:.2f} ms total.", "",
+                "| ms | file | mode | chars | bytecode bytes | error | preview |",
+                "|---:|---|---|---:|---:|---|---|"]
+        for c in compiles:
+            out.append(f"| {c.dur_ns / 1e6:.2f} | {c.filename} | {c.mode} | "
+                       f"{c.source_chars} | {c.bytecode_size} | {c.failed or ''} | "
+                       f"{c.source_preview.replace('|', '/')} |")
+    os_events = sorted(getattr(t, "os_events", ()), key=lambda o: o.t_ns)
+    if os_events:
+        out += ["", "## OS events", "",
+                "| source | thread | name | args | result | ms |",
+                "|---|---|---|---|---|---:|"]
+        for o in os_events:
+            duration = f"{o.dur_ns / 1e6:.2f}" if o.dur_ns is not None else ""
+            out.append(f"| {o.source} | {o.thread} | {o.name} | "
+                       f"{o.args.replace('|', '/')} | {o.result.replace('|', '/')} | {duration} |")
     out += ["", "## Walkthrough", ""]
     walk = _walkthrough(t)
     if not walk:

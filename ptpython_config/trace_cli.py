@@ -6,7 +6,10 @@ import argparse
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 
 
 def _sibling(name: str):
@@ -29,7 +32,8 @@ def _settings(args):
         c_calls=args.c_calls, lines=args.lines, bytecode=args.bytecode,
         suppress=args.suppress, focus=args.focus, memory=args.memory,
         mode=mode, watchpoints=args.watch, stop_conditions=args.stop,
-        max_events=args.max_events,
+        max_events=args.max_events, audit=args.audit,
+        audit_patterns=tuple(args.audit_pattern) if args.audit_pattern else None,
     )
     for pattern in args.tracepoint:
         settings.tracepoint(pattern)
@@ -53,6 +57,10 @@ def _add_recording_options(parser) -> None:
     parser.add_argument("--c-calls", action="store_true", help="record calls into C code")
     parser.add_argument("--bytecode", action="store_true", help="record bytecode instructions")
     parser.add_argument("--memory", action="store_true", help="track Python allocations")
+    parser.add_argument("--audit", action="store_true",
+                        help="record Python-visible OS-facing audit events")
+    parser.add_argument("--audit-pattern", action="append", default=[], metavar="GLOB",
+                        help="override the audit event globs (repeatable)")
     parser.add_argument("--focus", action="append", default=[], metavar="MODULE",
                         help="also trace this library module/package (repeatable)")
     parser.add_argument("--suppress", action="append", default=[], metavar="PATTERN")
@@ -64,6 +72,11 @@ def _add_recording_options(parser) -> None:
                         help="also save this trace in DIR")
     parser.add_argument("--html", metavar="FILE", help="also write an HTML report")
     parser.add_argument("--md", metavar="FILE", help="also write a Markdown report")
+    parser.add_argument("--json", metavar="FILE", help="also write the trace as JSON")
+    parser.add_argument("--strace", action="store_true",
+                        help="run the script under Linux strace and merge syscalls (WSL/Linux)")
+    parser.add_argument("--strace-log", metavar="FILE",
+                        help="keep the raw strace log at FILE")
     parser.add_argument("--speedscope", metavar="FILE",
                         help="write sampling data in speedscope format")
     parser.add_argument("--view", action="store_true", help="open the viewer (needs a terminal)")
@@ -74,10 +87,21 @@ def _report(trace, args) -> int:
     print(f"[lens] {len(trace.nodes)} calls, {len(trace.events)} steps, "
           f"{trace.duration_ns / 1e6:.2f} ms"
           + (f", stopped: {trace.stop_reason}" if trace.stop_reason else ""))
+    compiles = getattr(trace, "compile_events", ())
+    if compiles:
+        total = sum(c.dur_ns for c in compiles)
+        print(f"[lens] bytecode generation: {len(compiles)} compile(s), "
+              f"{total / 1e6:.2f} ms")
+    if trace.os_events:
+        audits = sum(1 for e in trace.os_events if e.source == "audit")
+        syscalls = sum(1 for e in trace.os_events if e.source == "syscall")
+        print(f"[lens] OS events: {audits} audit, {syscalls} syscall")
     if args.html:
         print(f"[lens] HTML: {Store.export_html(trace, args.html)}")
     if args.md:
         print(f"[lens] Markdown: {Store.export_markdown(trace, args.md)}")
+    if args.json:
+        print(f"[lens] JSON: {Store.save_trace(trace, args.json)}")
     if args.speedscope and trace.sampling is not None:
         S = _sibling("trace_sampling")
         path = args.speedscope
@@ -96,7 +120,74 @@ def _open_viewer(trace, args=None) -> None:
     V.TraceViewer(trace, settings=settings).run()
 
 
+def _strace_child_args(args, json_path: str) -> list[str]:
+    command = [sys.executable, "-m", "ptpython_config.trace_cli", "run", args.script]
+    if args.mode != "events":
+        command += ["--mode", args.mode]
+    for flag, attribute in (
+        ("--lines", "lines"), ("--c-calls", "c_calls"),
+        ("--bytecode", "bytecode"), ("--memory", "memory"),
+        ("--audit", "audit"),
+    ):
+        if getattr(args, attribute):
+            command.append(flag)
+    for pattern in args.audit_pattern:
+        command += ["--audit-pattern", pattern]
+    for pattern in args.focus:
+        command += ["--focus", pattern]
+    for pattern in args.suppress:
+        command += ["--suppress", pattern]
+    for expression in args.watch:
+        command += ["--watch", expression]
+    for expression in args.stop:
+        command += ["--stop", expression]
+    for pattern in args.tracepoint:
+        command += ["--tracepoint", pattern]
+    command += ["--max-events", str(args.max_events), "--json", json_path]
+    if args.script_args:
+        command += ["--", *args.script_args]
+    return command
+
+
+def _run_with_strace(args) -> int:
+    if os.name == "nt" or shutil.which("strace") is None:
+        print("ptlens: --strace needs Linux strace (use it from WSL or Linux, "
+              "after installing the strace package).", file=sys.stderr)
+        return 2
+    native = _sibling("trace_native")
+    Store = _sibling("trace_store")
+    folder = tempfile.mkdtemp(prefix="ptlens-strace-")
+    log = os.path.abspath(args.strace_log) if args.strace_log else os.path.join(folder, "syscalls.log")
+    trace_path = os.path.join(folder, "trace.json")
+    command = native.strace_argv(_strace_child_args(args, trace_path), log)
+    env = dict(os.environ)
+    env["PTPLENS_STRACE_CHILD"] = "1"
+    try:
+        result = subprocess.run(command, env=env).returncode
+        if not os.path.exists(trace_path):
+            print("ptlens: the traced child did not produce a trace.", file=sys.stderr)
+            return result or 1
+        trace = Store.load_trace(trace_path)
+        try:
+            count = native.attach_strace(trace, log, window=True)
+        except ValueError as error:
+            print(f"ptlens: {error}", file=sys.stderr)
+            count = 0
+        if count:
+            print(f"[lens] attached {count} syscall events from strace")
+        _report(trace, args)
+        return result
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _is_strace_child() -> bool:
+    return os.environ.get("PTPLENS_STRACE_CHILD") == "1"
+
+
 def _cmd_run(args) -> int:
+    if getattr(args, "strace", False):
+        return _run_with_strace(args)
     session = _make_session(args)
     try:
         session.run_script(args.script, argv=args.script_args)
@@ -107,12 +198,20 @@ def _cmd_run(args) -> int:
 
         traceback.print_exc()
         if session.last is not None:
-            _report(session.last, args)
+            if _is_strace_child():
+                if args.json:
+                    _sibling("trace_store").save_trace(session.last, args.json)
+            else:
+                _report(session.last, args)
         return 1
     else:
         code = 0
     trace = session.last
     if trace is None:
+        return code
+    if _is_strace_child():
+        if args.json:
+            _sibling("trace_store").save_trace(trace, args.json)
         return code
     _report(trace, args)
     return code
@@ -134,6 +233,26 @@ def _cmd_export(args) -> int:
         print(Store.export_markdown(trace, args.md, label=args.label))
     if args.json:
         Store.save_trace(trace, args.json, label=args.label)
+    return 0
+
+
+def _cmd_import_native(args) -> int:
+    Store = _sibling("trace_store")
+    native = _sibling("trace_native")
+    trace = Store.load_trace(args.trace)
+    try:
+        count = native.attach_strace(trace, args.log, window=not args.all)
+    except ValueError as error:
+        print(f"ptlens: {error}", file=sys.stderr)
+        return 2
+    print(f"[lens] attached {count} syscall events")
+    out = args.out or str(__import__("pathlib").Path(args.trace).with_suffix(".native.json"))
+    Store.save_trace(trace, out)
+    print(f"[lens] JSON: {out}")
+    if args.html:
+        print(f"[lens] HTML: {Store.export_html(trace, args.html)}")
+    if args.md:
+        print(f"[lens] Markdown: {Store.export_markdown(trace, args.md)}")
     return 0
 
 
@@ -174,7 +293,8 @@ def build_parser() -> argparse.ArgumentParser:
     profile.set_defaults(func=_cmd_run, profile=True, mode="sample", lines=False,
                          c_calls=False, bytecode=False, memory=False, focus=[],
                          suppress=[], watch=[], stop=[], tracepoint=[], max_events=50_000,
-                         history_dir=None, md=None)
+                         history_dir=None, md=None, json=None, audit=False,
+                         audit_pattern=[])
 
     view = sub.add_parser("view", help="open a saved trace")
     view.add_argument("trace")
@@ -193,6 +313,17 @@ def build_parser() -> argparse.ArgumentParser:
     diff.add_argument("after")
     diff.set_defaults(func=_cmd_diff)
 
+    native = sub.add_parser("import-native",
+                            help="attach a Linux strace log to a saved trace")
+    native.add_argument("trace")
+    native.add_argument("log")
+    native.add_argument("--out", "-o", metavar="FILE")
+    native.add_argument("--all", action="store_true",
+                        help="include syscalls outside the trace's time window")
+    native.add_argument("--html", metavar="FILE")
+    native.add_argument("--md", metavar="FILE")
+    native.set_defaults(func=_cmd_import_native)
+
     history = sub.add_parser("history", help="list saved traces")
     history.add_argument("--dir")
     history.set_defaults(func=_cmd_history)
@@ -205,7 +336,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("run", "profile"):
         # Extra words after (or after options following) the script are the
         # script's own argv; ptlens options may appear before or after it.
-        args.script_args = extras
+        # argparse keeps a leading "--" separator in extras when options
+        # preceded it; it is not an argument for the script.
+        args.script_args = extras[1:] if extras and extras[0] == "--" else extras
     elif extras:
         parser.error("unrecognized arguments: " + " ".join(extras))
     if getattr(args, "profile", False) and args.mode != "sample":

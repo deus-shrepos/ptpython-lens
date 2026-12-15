@@ -10,9 +10,11 @@ Each command is compiled as "<repl-N>" so tracebacks show its source.
 Trace viewer
 ------------
 F8 cycles off -> record the next command -> record every command -> off.
-F7 opens the last trace (Python 3.12+), with ten views: Summary, Tree,
-Steps, Flow, Objects, Timeline, Profile, Source heat map, Memory and
-Flame (samples). H opens trace history; S opens settings; ? opens help.
+F7 opens the last trace (Python 3.12+), with views: Summary, Tree, Steps,
+Flow, Objects, Timeline, Profile, Source heat map, Memory, Flame
+(samples) and OS (audit/syscalls, key !). H opens trace history; S opens
+settings; ? opens help. `tracing.audit = True` records OS-facing audit
+events; `lens.attach_strace(path)` merges a Linux/WSL strace log.
 In the viewer, S sets what the next recording includes (C calls, lines,
 bytecode, memory, library stubs, mode), focus, watchpoints, tracepoints,
 stop conditions and suppressions; x suppresses the function on the
@@ -697,6 +699,8 @@ def _install_tracing(
     history: int = 50,
     history_dir: str | None = None,
     library_stubs: bool = False,
+    audit: bool = False,
+    audit_patterns=None,
 ) -> None:
     """F8 records, F7 views. The keyword arguments are the starting settings;
     change them at the prompt (`tracing`) or in the viewer (S)."""
@@ -730,6 +734,7 @@ def _install_tracing(
             for p in tracepoints),
         stop_conditions=stop_conditions, mode=mode, memory=memory,
         include_libraries=include_libraries, library_stubs=library_stubs,
+        audit=audit, audit_patterns=audit_patterns,
     )
     if history_dir is None:
         history_dir = os.environ.get("PTPYTHON_LENS_HISTORY_DIR")
