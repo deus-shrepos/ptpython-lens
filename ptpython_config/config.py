@@ -12,11 +12,14 @@ Trace viewer
 F8 cycles off -> record the next command -> record every command -> off.
 F7 opens the last trace (Python 3.12+), with views: Summary, Tree, Steps,
 Flow, Objects, Timeline, Profile, Source heat map, Memory, Flame
-(samples) and OS (audit/syscalls, key !). H opens trace history; S opens
-settings; ? opens help. `tracing.audit = True` records OS-facing audit
-events; `lens.attach_strace(path)` merges a Linux/WSL strace log.
+(samples), OS (audit/syscalls, key !) and C stacks (perf native stacks,
+key @). H opens trace history; S opens settings; ? opens help.
+`tracing.audit = True` records OS-facing audit events;
+`tracing.c_stacks = True` samples CPython/native C stacks with perf on
+Linux/WSL; `lens.attach_strace(path)` and `lens.attach_cstacks(path)`
+merge external native logs.
 In the viewer, S sets what the next recording includes (C calls, lines,
-bytecode, memory, library stubs, mode), focus, watchpoints, tracepoints,
+bytecode, memory, library stubs, C stacks, mode), focus, watchpoints, tracepoints,
 stop conditions and suppressions; x suppresses the function on the
 selected row, and i focuses the selected library stub's module.
 At the prompt, `tracing` shows and changes the same settings, and `lens`
@@ -701,6 +704,8 @@ def _install_tracing(
     library_stubs: bool = False,
     audit: bool = False,
     audit_patterns=None,
+    c_stacks: bool = False,
+    perf_hz: int = 99,
 ) -> None:
     """F8 records, F7 views. The keyword arguments are the starting settings;
     change them at the prompt (`tracing`) or in the viewer (S)."""
@@ -735,6 +740,7 @@ def _install_tracing(
         stop_conditions=stop_conditions, mode=mode, memory=memory,
         include_libraries=include_libraries, library_stubs=library_stubs,
         audit=audit, audit_patterns=audit_patterns,
+        c_stacks=c_stacks, perf_hz=perf_hz,
     )
     if history_dir is None:
         history_dir = os.environ.get("PTPYTHON_LENS_HISTORY_DIR")

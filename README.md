@@ -4,11 +4,12 @@ A [ptpython](https://github.com/prompt-toolkit/ptpython) configuration that turn
 
 - **Helix editing mode**, next to ptpython's Vi and Emacs modes.
 - **An exception explorer (F9)** for the last error: the exception chain, each frame's source and its local variables.
-- **A trace viewer (F7)** for recorded commands: summary, call tree, step replay, flow diagram, object history, task timeline with wait-for edges, profile, source heat map, memory and sampled flame graph.
+- **A trace viewer (F7)** for recorded commands: summary, call tree, step replay, flow diagram, object history, task timeline with wait-for edges, profile, source heat map, memory, sampled flame graph, OS audit/syscalls and native C stacks.
 - **Trace history, save/load, HTML/Markdown export and before/after diffs.**
 - **Watchpoints, conditional tracepoints and stop conditions** for narrowing a recording to the interesting moment.
 - **A programmatic API, `ptlens` command line and pytest plugin** that use the same recorder outside the REPL.
 - **OS visibility:** Python-visible audited actions (portable), Linux/WSL syscalls imported from `strace`, and bytecode-generation (`compile()`) cost per command.
+- **CPython-internal C stacks:** Linux/WSL `perf` samples with native call chains, including interpreter internals, attached to the trace's timeline.
 
 It was written for reading coroutine runtimes, such as a hand-written kernel with traps, a ready queue and a sleep heap, and asyncio code, but it works on any Python you type at the prompt.
 
@@ -19,6 +20,7 @@ It was written for reading coroutine runtimes, such as a hand-written kernel wit
 - Linux, macOS, WSL or native Windows. Both installers are included.
 - Pygments is optional: with it, source panes are syntax highlighted; without it they are plain text.
 - Native syscall capture additionally needs `strace` on Linux/WSL. On Ubuntu/WSL: `sudo apt install strace`. The audit layer works without any external tool.
+- CPython/native C stacks need `perf` on Linux/WSL. On Ubuntu/WSL: `sudo apt install linux-perf` (or `linux-tools-common` plus the kernel tools). Live sampling uses `perf record -p <this process>`; Windows has no perf backend yet.
 
 ## Install
 
@@ -101,7 +103,7 @@ F9 opens the most recent exception. The left side shows the exception, one line 
 
 ## Trace viewer
 
-`Tab` or the number keys switch views. `?` shows a glossary, `S` opens the settings, and `q` closes it. The history list is **H**.
+`Tab`, the number keys, `!` (OS) or `@` (C stacks) switch views. `?` shows a glossary, `S` opens the settings, and `q` closes it. The history list is **H**.
 
 | Key | View | What it shows |
 | --- | --- | --- |
@@ -116,6 +118,7 @@ F9 opens the most recent exception. The left side shows the exception, one line 
 | 9 | Memory | Net allocations by line from `tracemalloc`, with peak, block count and approximate change per task/thread. |
 | 0 | Flame | Text flame graph from the low-overhead sampling profiler. Requires `sample` or `both` recording mode. |
 | ! | OS | Python-visible audit events and imported Linux/WSL syscalls, with args, result, duration and nearest Python step. |
+| @ | C stacks | Perf samples of native C/C++ frames, including CPython internals such as `_PyEval_EvalFrameDefault`; shows time, tid/process and the full stack, with the nearest Python step. |
 
 ### Viewer keys that apply everywhere
 
@@ -149,7 +152,7 @@ Flow is designed to show messages between objects and tasks, not the internals o
 
 The **settings panel** (`S`) edits the next recording while you are looking at the last one:
 
-- `c` / `l` / `b` / `m` / `u` / `A`: C calls, statements, bytecode, memory, library stubs, OS audit.
+- `c` / `l` / `b` / `m` / `u` / `A` / `n`: C calls, statements, bytecode, memory, library stubs, OS audit, C stacks (perf).
 - `p`: recording mode `events → both → sample`.
 - `i` focus a library module/package; `w` add a watch expression; `t` add a tracepoint; `o` add a stop condition; `a` add a suppression.
 - `j`/`k` and `d` select and delete entries.
@@ -199,6 +202,40 @@ ptlens import-native trace.json /tmp/lens.strace --out merged.json --html report
 ```
 
 The strace reader handles follow mode with pids, absolute timestamps, durations, `-yy` fd paths and interleaved unfinished/resumed calls. It is Linux-only by nature: Windows ETW/WPR/Procmon import is not implemented, and driver dispatch calls cannot be seen from an in-process Python tracer. Audit events remain available on Windows.
+
+## CPython-internal C stacks
+
+Python tracing can only see Python frames and a thin C boundary. For the real native stack through CPython itself, ptpython-lens samples the process with Linux `perf` and imports the call chains:
+
+```python
+>>> tracing.c_stacks = True        # or F7, then S then n
+>>> tracing.perf_hz = 99           # default sampling frequency
+```
+
+From the CLI:
+
+```sh
+ptlens run script.py --c-stacks --perf-hz 99 --json trace.json
+ptlens profile script.py --c-stacks --html profile.html
+```
+
+Live sampling starts a `perf record -p <this pid> -e cpu-clock:u -g -F <hz>` child around each recording, stops it at the end, and filters samples to that trace's monotonic time window. Frames become `CStackSample` records (timestamp, tid, process, native frames); the **C stacks** view (`@`) lists samples with their leaf frame and the right pane shows the full outermost-to-innermost stack, including CPython internals such as `_PyEval_EvalFrameDefault`, `PyEval_EvalCode`, `PyObject_Call*` and C extension frames. The nearest Python step is shown and Enter jumps to it.
+
+This is *sampling*, not per-call instrumentation: at 99 Hz short commands may produce no samples, and the view reflects where the process spent CPU time, not every C call. Increase `--perf-hz` for short workloads at the cost of more overhead. User-space frames come from perf's symbolization; missing local symbols appear as `[unknown]` (installing CPython debug symbols gives more names). Perf's CLOCK_MONOTONIC timestamps line up directly with `time.perf_counter_ns` on the same machine/boot.
+
+For a perf run started outside ptpython, attach its result to the last trace:
+
+```python
+>>> lens.attach_cstacks("/tmp/perf.data")     # or a `perf script` text file
+```
+
+or merge it into a saved trace:
+
+```sh
+ptlens import-cstacks trace.json /tmp/perf.data --out merged.json --html report.html
+```
+
+CPython/native C stacks require Linux/WSL `perf` and its `perf_event` permissions. If perf is missing or cannot attach, the trace still records normally and the Summary/CLI reports the C-stack error. There is no live Windows perf backend yet; a `perf script` text file can still be imported on any platform.
 
 ## Trace history, save/load, export and diff
 
@@ -324,7 +361,7 @@ namespace, trace = session.run_script("script.py")
 
 `TraceSettings.record(label)` is a shortcut for `session.record(label)` on the attached session. It is a context manager; the handle has a `.trace` attribute after the block exits. Context blocks force line events so statements in the already-running frame are visible; this does not change the `lines` setting for future runs.
 
-Other useful settings: `.c_calls`, `.lines`, `.bytecode`, `.memory`, `.audit`, `.audit_patterns`, `.mode` (`"events"`, `"sample"`, `"both"`), `.max_events`, `.focus`, `.watchpoints`, `.tracepoints`, `.stop_conditions`, `.suppress`, `.include_libraries`, `.library_stubs`, plus `.add`, `.add_watch`, `.tracepoint`, `.focus_on`, `.stop_when` and their removal methods. A recorded `Trace` carries `.compile_events`, `.os_events` and `.wall_start_ns`; `session.attach_strace(path)` merges a strace log into `.last`.
+Other useful settings: `.c_calls`, `.lines`, `.bytecode`, `.memory`, `.audit`, `.audit_patterns`, `.c_stacks`, `.perf_hz`, `.mode` (`"events"`, `"sample"`, `"both"`), `.max_events`, `.focus`, `.watchpoints`, `.tracepoints`, `.stop_conditions`, `.suppress`, `.include_libraries`, `.library_stubs`, plus `.add`, `.add_watch`, `.tracepoint`, `.focus_on`, `.stop_when` and their removal methods. A recorded `Trace` carries `.compile_events`, `.os_events`, `.c_stacks`, `.c_stack_error` and `.wall_start_ns`; `session.attach_strace(path)` merges a strace log into `.last`, and `session.attach_cstacks(path)` merges perf.data or `perf script` text.
 
 The session exposes `.mode` (`off`/`next`/`on`), `.cycle_arm()`, `.start()`, `.stop()`, `.history`, `.last`, `.last_exception`, `.previous_trace()`, `.next_trace()`, `.select()`, `.store`, `.record()`, `.run()` and `.run_script()`. `session.close()` releases the recorder.
 
@@ -369,7 +406,8 @@ The hook records `pytest_runtest_call` with a two-trace history and no autosave;
 - Sampling mode can miss short commands, and its effective interval on Windows is limited by timer resolution and GIL scheduling. Memory recording is performed by the event tracer, not in sample-only mode.
 - Saved traces do not preserve code objects, so bytecode details are unavailable after reload.
 - Audit events are Python-visible actions, not raw syscalls. The audit hook is permanent once installed (it only forwards while an audit-enabled trace is active), because `sys.addaudithook` cannot be removed.
-- Native syscall import currently supports Linux/WSL `strace` logs only. Windows ETW/WPR/Procmon import, CPython-internal C stacks and driver/kernel-function tracing are not implemented. WSL attaching to an already running ptpython may be restricted by `ptrace_scope`; launching under strace (`ptlens run --strace` or `strace ... ptpython`) is the reliable route.
+- Native syscall import currently supports Linux/WSL `strace` logs only. Windows ETW/WPR/Procmon import and driver/kernel-function tracing are not implemented. WSL attaching to an already running ptpython may be restricted by `ptrace_scope`; launching under strace (`ptlens run --strace` or `strace ... ptpython`) is the reliable route.
+- CPython-internal C stacks are sampled through Linux/WSL `perf` (`cpu-clock:u`, user-space call chains), not instrumented per call. Windows has no live perf backend yet. Kernel stacks and driver/IRP internals are separate from these user-space perf samples; kernel call chains may need privilege and are not imported by the default `perf record` command.
 - Bytecode-generation timing covers `compile()` calls while the event tracer is active. It is not available in sample-only mode, and timing includes the wrapper's own small overhead.
 
 ## Example
@@ -411,6 +449,7 @@ ptpython_config/
   trace_sampling.py     low-overhead stack sampler, flame data, speedscope
   trace_store.py        JSON codec, history store, HTML/Markdown export, diff
   trace_native.py       strace log parser and syscall-to-trace alignment
+  trace_cstacks.py      perf C-stack sampler, perf script parser and alignment
   trace_viewer.py       F7 viewer, all ten views and overlays
   trace_source.py       shared Pygments highlighting
   exception_viewer.py   F9 explorer and trace cross-link

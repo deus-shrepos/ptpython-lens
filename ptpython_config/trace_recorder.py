@@ -35,7 +35,9 @@ Limitations
     pause_handler); it blocks the traced program while at the prompt.
   - Compile timing wraps builtins.compile while the event tracer is active;
     os audit is Python-visible actions, not raw syscalls (import a strace log
-    with trace_native.py for those).
+    with trace_native.py for those).  Native CPython C stacks live in
+    trace_cstacks.py and are sampled by TraceSession with perf around a
+    recording; Trace.c_stacks carries the samples.
 """
 
 from __future__ import annotations
@@ -61,9 +63,10 @@ from types import CodeType, FrameType, FunctionType, MethodType
 
 __all__ = [
     "TraceSettings", "TracePoint", "MemoryStat", "MemoryReport", "CompileEvent",
-    "OsEvent", "Change", "Event", "Node", "Participant", "TaskState", "Trace",
-    "Tracer", "SUPPORTED", "is_repl_filename", "safe_repr", "compile_condition",
-    "safe_eval", "DEFAULT_AUDIT_PATTERNS",
+    "OsEvent", "CFrame", "CStackSample", "CStackProfile", "Change", "Event",
+    "Node", "Participant", "TaskState", "Trace", "Tracer", "SUPPORTED",
+    "is_repl_filename", "safe_repr", "compile_condition", "safe_eval",
+    "DEFAULT_AUDIT_PATTERNS",
 ]
 
 SUPPORTED = sys.version_info >= (3, 12)
@@ -364,6 +367,36 @@ class OsEvent:
     step: int = -1  # Python event index when seen/nearest, when known
 
 
+@dataclass(slots=True)
+class CFrame:
+    """One native (C/C++) stack frame, as symbolized by perf."""
+
+    name: str
+    module: str = ""
+    address: str = ""
+
+
+@dataclass(slots=True)
+class CStackSample:
+    """A perf sample with a CPython/native C call stack."""
+
+    t_ns: int
+    tid: int
+    comm: str
+    frames: tuple[CFrame, ...] = ()  # outermost -> innermost (leaf last)
+    node: int = -1
+    step: int = -1
+
+
+@dataclass(slots=True)
+class CStackProfile:
+    """Native C-stack samples imported from perf, or sampled live by perf."""
+
+    samples: list[CStackSample] = field(default_factory=list)
+    frequency: int | None = None
+    source: str = "perf"
+
+
 class TraceSettings:
     """What to record. One instance is shared by the REPL, the recorder and
     the viewer, so a suppression added in the viewer applies to the next
@@ -385,7 +418,8 @@ class TraceSettings:
                  mode: str = "events", memory: bool = False,
                  sample_interval_ms: float = 5.0, include_libraries: bool = False,
                  library_stubs: bool = False, audit: bool = False,
-                 audit_patterns=None) -> None:
+                 audit_patterns=None, c_stacks: bool = False,
+                 perf_hz: int = 99) -> None:
         self.c_calls = c_calls
         self.lines = lines
         self.bytecode = bytecode
@@ -417,6 +451,11 @@ class TraceSettings:
             tuple(audit_patterns) if audit_patterns is not None
             else DEFAULT_AUDIT_PATTERNS
         )
+        # Sample CPython/native C stacks with perf (Linux/WSL) around each
+        # recording.  Perf is an external tool; no-op with a trace error when
+        # it is unavailable.  perf_hz is the sampling frequency.
+        self.c_stacks = c_stacks
+        self.perf_hz = perf_hz
         # Set by the REPL/session that owns this settings object, so
         # `with tracing.record():` works at the prompt.
         self.session = None
@@ -504,6 +543,8 @@ class TraceSettings:
         bits = [f"tracing: {self.mode} mode; records {on}; suppresses {sup}"]
         if self.audit:
             bits.append("  audit: " + ", ".join(self.audit_patterns))
+        if self.c_stacks:
+            bits.append(f"  C stacks: perf at {self.perf_hz} Hz (Linux/WSL)")
         if self.focus:
             bits.append("  focus: " + ", ".join(self.focus))
         if self.watchpoints:
@@ -514,7 +555,7 @@ class TraceSettings:
                 for t in self.tracepoints))
         if self.stop_conditions:
             bits.append("  stop when: " + "; ".join(self.stop_conditions))
-        bits.append("  set: tracing.c_calls / lines / bytecode / memory / audit / mode = ...")
+        bits.append("  set: tracing.c_calls / lines / bytecode / memory / audit / c_stacks / mode = ...")
         bits.append("  tracing.add(...), tracing.add_watch(...), tracing.tracepoint(...), "
                     "tracing.focus_on(...), or S in the F7 viewer")
         return "\n".join(bits)
@@ -674,6 +715,10 @@ class Trace:
     sources: dict[str, tuple[str, ...]] = field(default_factory=dict)
     compile_events: list[CompileEvent] = field(default_factory=list)
     os_events: list[OsEvent] = field(default_factory=list)
+    # Native C stacks (perf) sampled or imported for this trace.  None means
+    # none were requested/available; c_stack_error explains a failed attempt.
+    c_stacks: CStackProfile | None = None
+    c_stack_error: str = ""
     # Wall-clock ns at start; used to align external syscall traces with the
     # monotonic perf_counter_ns clock used by the Python events.
     wall_start_ns: int = 0

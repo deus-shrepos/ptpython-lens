@@ -78,7 +78,7 @@ class TraceSession:
         for name in ("config.py", "trace_session.py", "trace_sampling.py",
                      "trace_store.py", "trace_cli.py", "trace_viewer.py",
                      "exception_viewer.py", "pretty.py", "trace_source.py",
-                     "trace_native.py", "pytest_plugin.py"):
+                     "trace_native.py", "trace_cstacks.py", "pytest_plugin.py"):
             excluded.append(os.path.join(folder, name))
         self.tracer = R.Tracer(settings=settings, exclude_files=tuple(excluded))
         self.mode = "off"
@@ -88,6 +88,9 @@ class TraceSession:
         self._source = ""
         self._sampler = None
         self._sample_profile = None
+        self._c_sampler = None
+        self._c_frequency = int(getattr(settings, "perf_hz", 99))
+        self._c_sampler_error = ""
         self.last = None
         self.last_exception: BaseException | None = None
         self._history_index = 0
@@ -130,13 +133,24 @@ class TraceSession:
         self._kind = mode
         self._sample_profile = None
         self._sampler = None
+        self._c_sampler = None
+        self._c_sampler_error = ""
+        self._c_frequency = int(getattr(self.settings, "perf_hz", 99))
         self._from_arm = from_arm
         self._start_ns = time.perf_counter_ns()
+        if getattr(self.settings, "c_stacks", False):
+            try:
+                C = _ensure("trace_cstacks")
+                self._c_sampler = C.PerfSampler(self._c_frequency)
+                self._c_sampler.start()
+            except BaseException as error:
+                self._c_sampler = None
+                self._c_sampler_error = str(error)
         event_started = False
-        if mode in ("events", "both"):
-            self.tracer.start(source, force_lines=force_lines)
-            event_started = True
         try:
+            if mode in ("events", "both"):
+                self.tracer.start(source, force_lines=force_lines)
+                event_started = True
             if mode in ("sample", "both"):
                 S = _ensure("trace_sampling")
                 excluded = tuple(self.tracer.exclude_files)
@@ -149,6 +163,12 @@ class TraceSession:
             if event_started:
                 self.tracer.stop()
             self._sampler = None
+            if self._c_sampler is not None:
+                try:
+                    self._c_sampler.stop()
+                except Exception:
+                    pass
+                self._c_sampler = None
             raise
         self._active = True
 
@@ -177,6 +197,27 @@ class TraceSession:
                 trace.truncated = True
             if "sample" not in trace.levels:
                 trace.levels = trace.levels + ("sample",)
+        # perf runs outside the Python interpreter; stop it after the trace's
+        # end time and keep only samples that fall inside that window.
+        sampler = self._c_sampler
+        self._c_sampler = None
+        c_samples = None
+        if sampler is not None:
+            try:
+                c_samples = sampler.stop()
+            except BaseException as error:
+                self._c_sampler_error = str(error)
+        if c_samples is not None:
+            try:
+                C = _ensure("trace_cstacks")
+                C.attach_samples(trace, c_samples, window=True,
+                                 frequency=self._c_frequency)
+            except BaseException as error:
+                self._c_sampler_error = str(error)
+        if trace.c_stacks is not None and "C stacks" not in trace.levels:
+            trace.levels = trace.levels + ("C stacks",)
+        if self._c_sampler_error:
+            trace.c_stack_error = self._c_sampler_error
         self._active = False
         self.last = trace
         self.last_exception = exception
@@ -269,6 +310,21 @@ class TraceSession:
             raise RuntimeError("no trace to attach syscalls to")
         native = _ensure("trace_native")
         count = native.attach_strace(target, path, window=window)
+        return count
+
+    def attach_cstacks(self, path, trace=None, window: bool = True) -> int:
+        """Attach CPython/native C stacks from perf data or ``perf script`` text.
+
+        Use this for a perf run started outside ptpython.  Samples are filtered
+        to the trace's monotonic time window and added to the C stacks view.
+        """
+        target = trace if trace is not None else self.last
+        if target is None:
+            raise RuntimeError("no trace to attach C stacks to")
+        C = _ensure("trace_cstacks")
+        count = C.attach_perf(target, path, window=window)
+        if target.c_stacks is not None and "C stacks" not in target.levels:
+            target.levels = target.levels + ("C stacks",)
         return count
 
     def failed(self, trace=None) -> bool:

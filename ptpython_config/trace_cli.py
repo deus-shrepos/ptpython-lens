@@ -34,6 +34,8 @@ def _settings(args):
         mode=mode, watchpoints=args.watch, stop_conditions=args.stop,
         max_events=args.max_events, audit=args.audit,
         audit_patterns=tuple(args.audit_pattern) if args.audit_pattern else None,
+        c_stacks=getattr(args, "c_stacks", False),
+        perf_hz=getattr(args, "perf_hz", 99),
     )
     for pattern in args.tracepoint:
         settings.tracepoint(pattern)
@@ -77,6 +79,10 @@ def _add_recording_options(parser) -> None:
                         help="run the script under Linux strace and merge syscalls (WSL/Linux)")
     parser.add_argument("--strace-log", metavar="FILE",
                         help="keep the raw strace log at FILE")
+    parser.add_argument("--c-stacks", action="store_true",
+                        help="sample CPython/native C stacks with perf (Linux/WSL)")
+    parser.add_argument("--perf-hz", type=int, default=99,
+                        help="perf sampling frequency in Hz (default 99)")
     parser.add_argument("--speedscope", metavar="FILE",
                         help="write sampling data in speedscope format")
     parser.add_argument("--view", action="store_true", help="open the viewer (needs a terminal)")
@@ -96,6 +102,11 @@ def _report(trace, args) -> int:
         audits = sum(1 for e in trace.os_events if e.source == "audit")
         syscalls = sum(1 for e in trace.os_events if e.source == "syscall")
         print(f"[lens] OS events: {audits} audit, {syscalls} syscall")
+    if trace.c_stacks is not None:
+        print(f"[lens] C stacks: {len(trace.c_stacks.samples)} samples"
+              + (f" at {trace.c_stacks.frequency} Hz" if trace.c_stacks.frequency else ""))
+    elif trace.c_stack_error:
+        print(f"[lens] C stacks unavailable: {trace.c_stack_error}")
     if args.html:
         print(f"[lens] HTML: {Store.export_html(trace, args.html)}")
     if args.md:
@@ -127,10 +138,12 @@ def _strace_child_args(args, json_path: str) -> list[str]:
     for flag, attribute in (
         ("--lines", "lines"), ("--c-calls", "c_calls"),
         ("--bytecode", "bytecode"), ("--memory", "memory"),
-        ("--audit", "audit"),
+        ("--audit", "audit"), ("--c-stacks", "c_stacks"),
     ):
         if getattr(args, attribute):
             command.append(flag)
+    if getattr(args, "c_stacks", False):
+        command += ["--perf-hz", str(getattr(args, "perf_hz", 99))]
     for pattern in args.audit_pattern:
         command += ["--audit-pattern", pattern]
     for pattern in args.focus:
@@ -256,6 +269,26 @@ def _cmd_import_native(args) -> int:
     return 0
 
 
+def _cmd_import_cstacks(args) -> int:
+    Store = _sibling("trace_store")
+    C = _sibling("trace_cstacks")
+    trace = Store.load_trace(args.trace)
+    try:
+        count = C.attach_perf(trace, args.source, window=not args.all)
+    except (RuntimeError, ValueError) as error:
+        print(f"ptlens: {error}", file=sys.stderr)
+        return 2
+    print(f"[lens] attached {count} C-stack samples")
+    out = args.out or str(__import__("pathlib").Path(args.trace).with_suffix(".cstacks.json"))
+    Store.save_trace(trace, out)
+    print(f"[lens] JSON: {out}")
+    if args.html:
+        print(f"[lens] HTML: {Store.export_html(trace, args.html)}")
+    if args.md:
+        print(f"[lens] Markdown: {Store.export_markdown(trace, args.md)}")
+    return 0
+
+
 def _cmd_diff(args) -> int:
     Store = _sibling("trace_store")
     diff = Store.diff_traces(Store.load_trace(args.before), Store.load_trace(args.after))
@@ -290,11 +323,14 @@ def build_parser() -> argparse.ArgumentParser:
     profile.add_argument("--speedscope", metavar="FILE")
     profile.add_argument("--html", metavar="FILE")
     profile.add_argument("--view", action="store_true")
+    profile.add_argument("--c-stacks", action="store_true",
+                         help="also sample CPython/native C stacks with perf")
+    profile.add_argument("--perf-hz", type=int, default=99)
     profile.set_defaults(func=_cmd_run, profile=True, mode="sample", lines=False,
                          c_calls=False, bytecode=False, memory=False, focus=[],
                          suppress=[], watch=[], stop=[], tracepoint=[], max_events=50_000,
                          history_dir=None, md=None, json=None, audit=False,
-                         audit_pattern=[])
+                         audit_pattern=[], c_stacks=False, perf_hz=99)
 
     view = sub.add_parser("view", help="open a saved trace")
     view.add_argument("trace")
@@ -323,6 +359,17 @@ def build_parser() -> argparse.ArgumentParser:
     native.add_argument("--html", metavar="FILE")
     native.add_argument("--md", metavar="FILE")
     native.set_defaults(func=_cmd_import_native)
+
+    cstacks = sub.add_parser("import-cstacks",
+                             help="attach perf C stacks to a saved trace")
+    cstacks.add_argument("trace")
+    cstacks.add_argument("source", help="perf.data or perf script text")
+    cstacks.add_argument("--out", "-o", metavar="FILE")
+    cstacks.add_argument("--all", action="store_true",
+                         help="include samples outside the trace's time window")
+    cstacks.add_argument("--html", metavar="FILE")
+    cstacks.add_argument("--md", metavar="FILE")
+    cstacks.set_defaults(func=_cmd_import_cstacks)
 
     history = sub.add_parser("history", help="list saved traces")
     history.add_argument("--dir")

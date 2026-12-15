@@ -176,6 +176,18 @@ def trace_to_dict(trace) -> dict:
              "node": o.node, "step": o.step}
             for o in getattr(trace, "os_events", ())
         ],
+        "c_stacks": None if getattr(trace, "c_stacks", None) is None else {
+            "frequency": trace.c_stacks.frequency,
+            "source": trace.c_stacks.source,
+            "samples": [
+                {"t_ns": s.t_ns, "tid": s.tid, "comm": s.comm,
+                 "node": s.node, "step": s.step,
+                 "frames": [{"name": f.name, "module": f.module,
+                             "address": f.address} for f in s.frames]}
+                for s in trace.c_stacks.samples
+            ],
+        },
+        "c_stack_error": getattr(trace, "c_stack_error", ""),
         "wall_start_ns": getattr(trace, "wall_start_ns", 0),
     }
 
@@ -262,6 +274,17 @@ def trace_from_dict(data: dict):
             o.get("result", ""), o.get("dur_ns"), o.get("thread", ""),
             o.get("node", -1), o.get("step", -1),
         ) for o in inner.get("os_events", ())],
+        c_stacks=None if inner.get("c_stacks") is None else R.CStackProfile(
+            samples=[R.CStackSample(
+                s["t_ns"], s.get("tid", 0), s.get("comm", ""),
+                tuple(R.CFrame(f.get("name", ""), f.get("module", ""),
+                               f.get("address", "")) for f in s.get("frames", ())),
+                s.get("node", -1), s.get("step", -1),
+            ) for s in inner["c_stacks"].get("samples", ())],
+            frequency=inner["c_stacks"].get("frequency"),
+            source=inner["c_stacks"].get("source", "perf"),
+        ),
+        c_stack_error=inner.get("c_stack_error", ""),
         wall_start_ns=inner.get("wall_start_ns", 0),
     )
     # A <repl-N> file no longer exists on disk in a new process; make its
@@ -627,6 +650,17 @@ def export_html(trace, path: str | os.PathLike, label: str | None = None) -> str
     ]
     tasks_text = ", ".join(sorted({n.task for n in t.nodes if n.task})) or "-"
     compile_total = sum(c.dur_ns for c in getattr(t, "compile_events", ()))
+    c_rows = []
+    if t.c_stacks is not None:
+        for s in sorted(t.c_stacks.samples, key=lambda x: x.t_ns):
+            stack = "\n".join(
+                f"{f.name} ({f.module})" for f in s.frames)
+            leaf = s.frames[-1].name if s.frames else ""
+            c_rows.append((
+                f"{(s.t_ns - t.start_ns) / 1e6:.2f}", s.tid, s.comm,
+                len(s.frames), leaf, stack,
+                s.step + 1 if s.step >= 0 else "",
+            ))
     summary = f"""
       <p><b>{_esc(command)}</b></p>
       <p>{len(t.nodes)} calls, {len(t.events)} steps,
@@ -637,6 +671,8 @@ def export_html(trace, path: str | os.PathLike, label: str | None = None) -> str
       <p>Bytecode generation: {len(getattr(t, 'compile_events', ()))} compile(s),
       {compile_total / 1e6:.2f} ms.</p>
       <p>OS events: {len(os_rows)} (audit and imported syscalls).</p>
+      <p>C stacks: {len(c_rows)} perf sample(s){(f' at {t.c_stacks.frequency} Hz' if t.c_stacks and t.c_stacks.frequency else '')}.
+      {_esc(t.c_stack_error) if getattr(t, 'c_stack_error', '') else ''}</p>
     """
     tabs = {
         "Summary": summary,
@@ -650,6 +686,7 @@ def export_html(trace, path: str | os.PathLike, label: str | None = None) -> str
         "Sampling": _html_table(["function", "self samples", "self ms", "total samples", "location"], sampling_rows),
         "Compile": _html_table(["file", "mode", "ms", "chars", "bytecode bytes", "error", "preview"], compile_rows),
         "OS": _html_table(["ms", "kind", "thread", "name", "args", "result", "ms", "nearest step"], os_rows),
+        "C stacks": _html_table(["ms", "tid", "process", "frames", "leaf", "stack", "nearest step"], c_rows),
         "Walkthrough": _html_table(["step", "function", "location", "source", "value", "note"], walk_rows),
     }
     buttons = "".join(f"<button data-tab='{_esc(name)}'>{_esc(name)}</button>" for name in tabs)
@@ -736,6 +773,20 @@ def export_markdown(trace, path: str | os.PathLike, label: str | None = None) ->
             duration = f"{o.dur_ns / 1e6:.2f}" if o.dur_ns is not None else ""
             out.append(f"| {o.source} | {o.thread} | {o.name} | "
                        f"{o.args.replace('|', '/')} | {o.result.replace('|', '/')} | {duration} |")
+    if t.c_stacks is not None:
+        out += ["", "## C stacks", "",
+                f"{len(t.c_stacks.samples)} perf sample(s)"
+                + (f" at {t.c_stacks.frequency} Hz" if t.c_stacks.frequency else "")
+                + (f" — {t.c_stack_error}" if getattr(t, "c_stack_error", "") else ""),
+                "", "| ms | tid | process | frames | leaf | stack |",
+                "|---:|---:|---|---:|---|---|"]
+        for s in sorted(t.c_stacks.samples, key=lambda x: x.t_ns):
+            leaf = s.frames[-1].name if s.frames else ""
+            stack = " → ".join(f.name for f in reversed(s.frames))
+            out.append(
+                f"| {(s.t_ns - t.start_ns) / 1e6:.2f} | {s.tid} | {s.comm} | "
+                f"{len(s.frames)} | {leaf.replace('|', '/')} | "
+                f"{stack.replace('|', '/')} |")
     out += ["", "## Walkthrough", ""]
     walk = _walkthrough(t)
     if not walk:

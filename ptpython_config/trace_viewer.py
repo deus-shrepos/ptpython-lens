@@ -1,6 +1,6 @@
 """Full-screen viewer for a recorded trace (see trace_recorder.py).
 
-Views (number keys 1-9, 0 and !, or Tab):
+Views (number keys 1-9, 0, ! and @, or Tab):
 
 Summary   What happened, in sentences: result, concurrency, time, errors,
           wait graph, compile cost, marks, and an outline of calls.
@@ -15,6 +15,7 @@ Source    Per-line hit/time heat map of a whole file.
 Memory    Net allocations by line, with approximate values per task.
 Flame     Inclusive sampled stack tree from tracing.mode = "sample"/"both".
 OS        Audit actions and imported syscalls, with args, result and time.
+C stacks  Perf samples with CPython-internal/native C call chains (@ key).
 
 H is trace history, S is settings, v opens the value pager, B/a bookmark
 or note a step, m shows marked steps, : jumps to a step/time, / filters
@@ -142,12 +143,14 @@ STYLE = Style.from_dict(
 
 # The order is the order of the numbered tabs.  0 selects the tenth view.
 VIEWS = ("summary", "tree", "steps", "flow", "objects", "timeline", "profile",
-         "source", "memory", "flame", "os")
+         "source", "memory", "flame", "os", "cstacks")
 VIEW_KEYS = {str(i + 1): name for i, name in enumerate(VIEWS[:9])}
 VIEW_KEYS["0"] = VIEWS[9]
 VIEW_KEYS["!"] = "os"
+VIEW_KEYS["@"] = "cstacks"
 PROFILE_SORTS = ("self", "total", "calls")
-FILTERABLE = ("tree", "steps", "flow", "objects", "profile", "memory", "os")
+FILTERABLE = ("tree", "steps", "flow", "objects", "profile", "memory", "os",
+              "cstacks")
 EIGHTHS = " ▏▎▍▌▋▊▉"
 
 
@@ -171,6 +174,8 @@ class _LocalSettings:
         self.library_stubs = False
         self.audit = False
         self.audit_patterns = ()
+        self.c_stacks = False
+        self.perf_hz = 99
         self.session = None
         self.c_calls = self.lines = self.bytecode = False
 
@@ -1201,6 +1206,12 @@ class TraceViewer:
         self.os_rows: list = []
         self.os_cursor = 0
         self.os_top = 0
+        profile = getattr(trace, "c_stacks", None)
+        self.c_stack_profile = profile
+        self.c_samples = sorted(profile.samples, key=lambda s: s.t_ns) if profile else []
+        self.c_rows: list = []
+        self.c_cursor = 0
+        self.c_top = 0
         self.sampling_stats: list = []
         self.flame_rows: list[tuple[int, object]] = []
         self.flame_cursor = 0
@@ -1461,6 +1472,13 @@ class TraceViewer:
                              event.thread or "")
         ]
         self.os_cursor = min(self.os_cursor, max(len(self.os_rows) - 1, 0))
+        self.c_rows = [
+            sample for sample in self.c_samples
+            if self._matches(sample.comm, str(sample.tid),
+                             *(frame.name for frame in sample.frames),
+                             *(frame.module for frame in sample.frames))
+        ]
+        self.c_cursor = min(self.c_cursor, max(len(self.c_rows) - 1, 0))
         # Tree: matching calls plus their ancestors.
         if self.filter_text:
             keep: set[int] = set()
@@ -1579,7 +1597,7 @@ class TraceViewer:
         key_for = {name: key for key, name in VIEW_KEYS.items()}
         for name in VIEWS:
             style = "class:tab.active" if name == self.view and not self.show_help else "class:tab"
-            title = "OS" if name == "os" else name.capitalize()
+            title = {"os": "OS", "cstacks": "C stacks"}.get(name, name.capitalize())
             out.append((style, f" {key_for[name]} {title} "))
         if self.trace.sampling is not None:
             out.append(("class:dim", f"  {self.trace.sampling.count} samples"))
@@ -1607,7 +1625,7 @@ class TraceViewer:
 
     def _footer(self) -> StyleAndTextTuples:
         if self.show_settings:
-            return [("", " c l b m u A record levels   p mode   i focus   w watch   t tracepoint   o stop   a suppress   d delete   j/k move   S q Esc close")]
+            return [("", " c l b m u A n record levels   p mode   i focus   w watch   t tracepoint   o stop   a suppress   d delete   j/k move   S q Esc close")]
         if self.show_help:
             return [("", " ? q Esc close help")]
         if self.show_history:
@@ -1631,6 +1649,7 @@ class TraceViewer:
             "memory": "j/k allocation  Enter source line",
             "flame": "j/k frame  details on the right",
             "os": "j/k event  Enter nearest Python step",
+            "cstacks": "j/k sample  Enter nearest Python step",
         }[self.view]
         if self.view in ("steps", "flow"):
             keys += "  c s b C calls/lines/bytecode  . , event kind"
@@ -1685,6 +1704,7 @@ class TraceViewer:
             "memory": self._memory_lines,
             "flame": self._flame_lines,
             "os": self._os_lines,
+            "cstacks": self._cstack_lines,
         }.get(self.view, lambda: [])()
 
     def _right_pane(self) -> StyleAndTextTuples:
@@ -1700,6 +1720,7 @@ class TraceViewer:
             "memory": self._memory_details,
             "flame": self._flame_details,
             "os": self._os_details,
+            "cstacks": self._cstack_details,
         }.get(self.view, lambda: [])()
 
     # ============================================================== help
@@ -1708,7 +1729,8 @@ class TraceViewer:
         st = self.settings
         rows: list[tuple[str, object]] = [
             ("c_calls", True), ("lines", True), ("bytecode", True), ("memory", True),
-            ("library_stubs", True), ("audit", True), ("mode", True),
+            ("library_stubs", True), ("audit", True), ("c_stacks", True),
+            ("mode", True),
         ]
         for pattern in getattr(st, "focus", ()):
             rows.append(("focus", pattern))
@@ -1735,12 +1757,13 @@ class TraceViewer:
         ]
         for k, (kind, value) in enumerate(rows):
             selected = k == self.settings_cursor
-            if kind in ("c_calls", "lines", "bytecode", "memory", "library_stubs", "audit"):
+            if kind in ("c_calls", "lines", "bytecode", "memory", "library_stubs",
+                        "audit", "c_stacks"):
                 key = {"c_calls": "c", "lines": "l", "bytecode": "b", "memory": "m",
-                       "library_stubs": "u", "audit": "A"}[kind]
+                       "library_stubs": "u", "audit": "A", "c_stacks": "n"}[kind]
                 labels = {"c_calls": "C calls", "lines": "lines", "bytecode": "bytecode",
                           "memory": "memory", "library_stubs": "lib stubs",
-                          "audit": "OS audit"}
+                          "audit": "OS audit", "c_stacks": "C stacks"}
                 what = {
                     "c_calls": "calls into C code with time",
                     "lines": "every statement, with locals; attribute changes per statement",
@@ -1748,6 +1771,7 @@ class TraceViewer:
                     "memory": "net Python allocations (tracemalloc), shown in the Memory view",
                     "library_stubs": "library call/return boundaries; i then focuses a module",
                     "audit": "Python-visible OS actions (open, sockets, subprocess, ...)",
+                    "c_stacks": "CPython/native C stacks via perf (Linux/WSL)",
                 }[kind]
                 on = bool(getattr(st, kind))
                 note = "  (in this trace)" if labels[kind] in recorded else ""
@@ -1794,7 +1818,7 @@ class TraceViewer:
         out.append(("class:title", " Add\n"))
         out.append(("class:dim",
                     "   i focus module/package   w watch expression   t tracepoint   o stop condition\n"
-                    "   a suppress pattern       c/l/b/m/u/A record levels\n"))
+                    "   a suppress pattern       c/l/b/m/u/A/n record levels\n"))
         out.append(("class:dim",
                     "   Suppress patterns: a function's qualified name (Kernel.handle, *.event) or\n"
                     "   a statement's location (tinyloop.py:42, <repl-3>:5). A suppressed call still\n"
@@ -1867,6 +1891,10 @@ class TraceViewer:
             event = self.os_rows[self.os_cursor]
             if 0 <= event.step < len(self.trace.events):
                 return event.step
+        if self.view == "cstacks" and self.c_rows:
+            sample = self.c_rows[self.c_cursor]
+            if 0 <= sample.step < len(self.trace.events):
+                return sample.step
         return None
 
     def _activate_view(self, name: str) -> None:
@@ -2174,6 +2202,14 @@ class TraceViewer:
             syscall_count = sum(1 for o in self.os_all if o.source == "syscall")
             para(("", f"OS events: {plural(audit_count, 'audit action')}, "
                       f"{plural(syscall_count, 'syscall')}."))
+        if self.c_stack_profile is not None:
+            leaf = self._top_c_frame()
+            note = (f"; hottest leaf {leaf}" if leaf else "")
+            para(("class:name", f"C stacks: {plural(len(self.c_samples), 'perf sample')}"
+                  + (f" at {self.c_stack_profile.frequency} Hz" if self.c_stack_profile.frequency else "")
+                  + note + "."))
+        elif t.c_stack_error:
+            para(("class:error", f"C stacks unavailable: {t.c_stack_error}"))
         if t.suppressed:
             listed = ", ".join(f"{p} ({plural(n, 'call')})" for p, n in t.suppressed.items())
             para(("class:hidden", f"Suppressed while recording: {listed}."))
@@ -3174,6 +3210,104 @@ class TraceViewer:
                                  "  syscall rows come from an imported strace log.\n"))
         return out
 
+    # ========================================================= C stacks
+
+    def _top_c_frame(self) -> str:
+        if not self.c_samples:
+            return ""
+        counts: dict[str, int] = {}
+        for sample in self.c_samples:
+            if not sample.frames:
+                continue
+            name = sample.frames[-1].name or "[unknown]"
+            counts[name] = counts.get(name, 0) + 1
+        if not counts:
+            return ""
+        return max(counts, key=counts.get)
+
+    def _cstack_lines(self) -> StyleAndTextTuples:
+        height = self._body_height() - 1
+        if self.c_stack_profile is None:
+            message = [
+                ("class:dim", " No C stack samples were recorded.\n"),
+                ("class:dim", " Enable C stacks with S then n, or run `ptlens ... --c-stacks`.\n"),
+                ("class:dim", " C stacks need Linux/WSL perf (`sudo apt install linux-perf`).\n"),
+            ]
+            if self.trace.c_stack_error:
+                message = [("class:error", " C stacks are unavailable: " + self.trace.c_stack_error + "\n"),
+                           ("class:dim", " On WSL/Linux install perf; on Windows there is no perf backend yet.\n")]
+            return message
+        if not self.c_samples:
+            return [("class:dim",
+                     " perf ran but returned no C stack samples.\n"
+                     " Short commands can finish between samples; try a longer command or --perf-hz 199.\n")]
+        if not self.c_rows:
+            return [("class:dim", " No C-stack samples match the current filter.\n")]
+        width = self._left_width()
+        self.c_cursor = max(0, min(self.c_cursor, max(len(self.c_rows) - 1, 0)))
+        self.c_top = _ensure_visible(self.c_cursor, self.c_top, height)
+        out: StyleAndTextTuples = [
+            ("class:colhead",
+             f" {'time':>9} {'tid':>7} {'comm':<12} {'frames':>6}  {'leaf (innermost C frame)'}".ljust(width) + "\n"),
+        ]
+        for r in range(self.c_top, min(self.c_top + height, len(self.c_rows))):
+            sample = self.c_rows[r]
+            leaf = sample.frames[-1].name if sample.frames else "(no callchain)"
+            line: StyleAndTextTuples = [
+                ("class:time", f" {self._at(sample.t_ns):>9} "),
+                ("class:dim", f"{sample.tid:>7} "),
+                ("class:name", f"{fit(sample.comm, 12)} "),
+                ("class:time", f"{len(sample.frames):>6}  "),
+                ("class:name", fit(leaf, max(width - 47, 15)).rstrip()),
+            ]
+            if r == self.c_cursor:
+                line = [(f"{style} class:sel", text) for style, text in line]
+            out.extend(line)
+            out.append(("", "\n"))
+        return out
+
+    def _cstack_details(self) -> StyleAndTextTuples:
+        if not self.c_rows:
+            return []
+        sample = self.c_rows[self.c_cursor]
+        out: StyleAndTextTuples = [
+            ("class:title", f" C stack at {self._at(sample.t_ns)}\n\n"),
+        ]
+        kv = lambda k, *v: self._kv(out, k, *v)  # noqa: E731
+        kv("tid", ("", str(sample.tid)))
+        if sample.comm:
+            kv("process", ("", sample.comm))
+        if self.c_stack_profile is not None and self.c_stack_profile.frequency:
+            kv("perf", ("", f"{self.c_stack_profile.frequency} Hz CPU-clock samples"))
+        if 0 <= sample.step < len(self.trace.events):
+            step = self.trace.events[sample.step]
+            node = self.trace.nodes[step.node]
+            kv("python", ("class:dim", f"nearest step {sample.step + 1}: {node.name}"))
+            lines = linecache.getlines(node.filename)
+            line_no = step.lines[-1] if step.lines else 0
+            if 0 < line_no <= len(lines):
+                out.append(("class:current", f"  {lines[line_no - 1].strip()}\n"))
+            out.append(("class:dim", "  Enter jumps to that Python step\n"))
+        out.append(("", "\n"))
+        if not sample.frames:
+            out.append(("class:dim", "  perf did not capture a call chain for this sample.\n"))
+            return out
+        out.append(("class:label", "  C stack (outermost → innermost)\n"))
+        for depth, frame in enumerate(sample.frames):
+            leaf = depth == len(sample.frames) - 1
+            module = os.path.basename(frame.module) if frame.module else ""
+            address = f" @ {frame.address}" if frame.address else ""
+            tag = "leaf" if leaf else f"{depth:>2}"
+            out.append(("class:dim", f"  {tag}  "))
+            out.append(("class:name" if leaf else "class:value", frame.name or "[unknown]"))
+            out.append(("class:dim", f"  ({module}{address})\n" if (module or address) else "\n"))
+        out.append(("", "\n"))
+        out.append(("class:dim",
+                    "  These are native C/C++ frames, including CPython internals such as\n"
+                    "  _PyEval_EvalFrameDefault.  Unknown symbols depend on perf's symbolization\n"
+                    "  of the interpreter and installed debug symbols.\n"))
+        return out
+
     # ======================================================== flame / sample
 
     def _flame_lines(self) -> StyleAndTextTuples:
@@ -3929,6 +4063,10 @@ class TraceViewer:
         def _(event):
             toggle_level("audit")
 
+        @sett.add("n")
+        def _(event):
+            toggle_level("c_stacks")
+
         @sett.add("p")
         def _(event):
             modes = ("events", "both", "sample")
@@ -4604,6 +4742,23 @@ class TraceViewer:
                 self.view = "steps"
             else:
                 self.message = "this OS event has no nearby Python step"
+
+        # -- CPython/native C stacks
+        csk = per_view["cstacks"]
+        add_list_moves(csk, lambda: self.c_cursor,
+                       lambda v: setattr(self, "c_cursor", v),
+                       lambda: len(self.c_rows))
+
+        @csk.add("enter")
+        def _(event):
+            if not self.c_rows:
+                return
+            sample = self.c_rows[self.c_cursor]
+            if 0 <= sample.step < len(self.trace.events):
+                self._goto_event(sample.step)
+                self.view = "steps"
+            else:
+                self.message = "this C-stack sample has no nearby Python step"
 
         searching = Condition(lambda: self.searching)
         return merge_key_bindings(
