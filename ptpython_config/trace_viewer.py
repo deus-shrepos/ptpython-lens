@@ -798,9 +798,11 @@ class FlowRow:
     depth: int  # nesting within its lifeline, for indenting internal rows
     folded: bool  # hidden unless folded rows are shown (r)
     turn: str = ""  # text of the turn separator drawn above this row
+    library: bool = False  # a library-stub row (hidden by default in Flow)
 
 
-def build_flow(trace: Trace, names: Names, collapse: bool) -> tuple[list[FlowLane], list[FlowRow]]:
+def build_flow(trace: Trace, names: Names, collapse: bool,
+               show_library: bool = True) -> tuple[list[FlowLane], list[FlowRow]]:
     """Lay each step out as a row between lifelines.
 
     With collapse on, every coroutine in an await chain shares the lifeline
@@ -808,6 +810,10 @@ def build_flow(trace: Trace, names: Names, collapse: bool) -> tuple[list[FlowLan
     `main` is one arrow from that task to whatever drives it. Each time a
     driver (your kernel, or asyncio's loop) starts or resumes a task, a turn
     separator is drawn.
+
+    show_library controls whether library-stub calls get their own lifelines
+    and rows; the viewer keeps them off by default because they explode the
+    diagram. Rows stay aligned with event indices either way.
     """
     nodes, events, parts = trace.nodes, trace.events, trace.participants
 
@@ -857,6 +863,12 @@ def build_flow(trace: Trace, names: Names, collapse: bool) -> tuple[list[FlowLan
     for i, e in enumerate(events):
         node = nodes[e.node]
         kind = e.kind
+        if node.stub and not show_library:
+            # A placeholder keeps event-index alignment without creating a
+            # lifeline (or a row) for library call/return stubs.
+            rows.append(FlowRow(i, -1, -1, kind, "", True, True, 0, True,
+                                library=True))
+            continue
         me = lane(lane_pid(e.node), i)
         method = node.name.rsplit(".", 1)[-1]
         same_lane_frames = sum(1 for n in e.stack if lane_of.get(lane_pid(n)) == me)
@@ -878,6 +890,8 @@ def build_flow(trace: Trace, names: Names, collapse: bool) -> tuple[list[FlowLan
                 label = f"line {e.lines[-1] if e.lines else '?'}: {e.value}"
             else:
                 label = f"{e.offset:>4} {e.value}"
+            for pid in e.changed:
+                lane(pid, i)
             rows.append(FlowRow(i, me, me, kind, label, False, True, depth, False))
             continue
 
@@ -930,6 +944,7 @@ def build_flow(trace: Trace, names: Names, collapse: bool) -> tuple[list[FlowLan
             row = FlowRow(i, me, me, kind, label, False, True, depth, False)
         for pid in e.changed:
             lane(pid, i)
+        row.library = node.stub
         rows.append(row)
     return lanes, rows
 
@@ -1116,6 +1131,8 @@ class TraceViewer:
         # Flow and objects.
         self.flow_collapse = True  # one lifeline per task (e expands)
         self.flow_show_folded = False  # trivial rows shown (r)
+        self.flow_show_library = False  # library stubs hidden in Flow (u shows)
+        self.flow_changes_only = False  # only attribute-change rows (C)
         self.flow_lane = 0
         self._rebuild_flow()
         self._index_lanes()
@@ -1362,6 +1379,10 @@ class TraceViewer:
             return False
         if self.marks_only and not (e.marks or i in self.bookmarks or i in self.notes):
             return False
+        # An attribute change is important enough to show in Flow even when
+        # its event kind (usually a statement) is otherwise hidden there.
+        if view == "flow" and e.changed:
+            return True
         kinds = self.show.get(view)
         return kinds is None or kinds.get(e.kind, True)
 
@@ -1391,7 +1412,9 @@ class TraceViewer:
             self.flow_ids = [
                 i for i, row in enumerate(self.flow_rows)
                 if self._shown("flow", i)
+                and (self.flow_show_library or not row.library)
                 and (self.flow_show_folded or not row.folded)
+                and (not self.flow_changes_only or bool(t.events[i].changed))
                 and (not self.flow_focus or self._flow_involves(i, self.flow_lane))
                 and self._matches(row.label,
                                   lanes[row.dst].label if row.dst >= 0 else "the prompt",
@@ -1549,6 +1572,14 @@ class TraceViewer:
             out.append(("class:mark", "   marked only"))
         if self.bookmarks or self.notes:
             out.append(("class:mark", f"   ★{len(self.bookmarks)} note {len(self.notes)}"))
+        if self.view == "flow":
+            changes = sum(1 for e in self.trace.events if e.changed)
+            if changes:
+                out.append(("class:changed", f"   ◆ {plural(changes, 'change')}"))
+            if self.flow_changes_only:
+                out.append(("class:filter", "   changes only"))
+            if self.flow_show_library:
+                out.append(("class:dim", "   library stubs shown"))
         if self.hidden_nodes:
             out.append(("class:hidden", f"   {len(self.hidden_nodes)} calls suppressed (S)"))
         if self.message:
@@ -1566,8 +1597,11 @@ class TraceViewer:
             return [("", " j/k scroll   y copy via terminal clipboard   v/Esc close")]
         keys = {
             "flow": "j/k step  [ ] lifeline  f only it" + (" (on)" if self.flow_focus else "")
+                    + "  n/N changes  C only changes" + (" (on)" if self.flow_changes_only else "")
                     + "  e " + ("expand chains" if self.flow_collapse else "group by task")
-                    + "  r " + ("hide" if self.flow_show_folded else "show") + " trivial  Enter steps",
+                    + "  r " + ("hide" if self.flow_show_folded else "show") + " trivial"
+                    + "  u libs" + (" (on)" if self.flow_show_library else "")
+                    + "  Enter steps",
             "objects": "j/k object  [ ] attribute  Enter show in Flow",
             "summary": "j/k scroll",
             "tree": "j/k move  h/l fold/unfold  E/C all  Enter steps",
@@ -3074,7 +3108,10 @@ class TraceViewer:
 
     def _rebuild_flow(self) -> None:
         old = self.flow_lanes[self.flow_lane].pid if getattr(self, "flow_lanes", None) else None
-        self.flow_lanes, self.flow_rows = build_flow(self.trace, self.names, self.flow_collapse)
+        self.flow_lanes, self.flow_rows = build_flow(
+            self.trace, self.names, self.flow_collapse,
+            show_library=self.flow_show_library,
+        )
         self.flow_lane_of = {lane.pid: j for j, lane in enumerate(self.flow_lanes)}
         # Which lifeline each call frame sits on, to mark lifelines on the stack.
         self.node_lane = [-1] * len(self.trace.nodes)
@@ -3132,6 +3169,48 @@ class TraceViewer:
             return True
         return self.flow_lanes[lane].pid in self.trace.events[i].changed
 
+    def _flow_toggle_library(self) -> None:
+        """Show or hide library-stub lifelines and rows in Flow, default off."""
+        current = self.flow_ids[self.flow_cursor] if self.flow_ids else 0
+        self.flow_show_library = not self.flow_show_library
+        self._rebuild_flow()
+        self._index_lanes()
+        self._apply_filter()
+        self.flow_cursor = max(bisect_right(self.flow_ids, current) - 1, 0)
+        self.message = ("showing library call stubs in Flow" if self.flow_show_library
+                        else "hiding library call stubs in Flow (Tree/Steps still show them)")
+
+    def _flow_toggle_changes(self) -> None:
+        """Filter Flow down to steps that changed an attribute."""
+        current = self.flow_ids[self.flow_cursor] if self.flow_ids else 0
+        self.flow_changes_only = not self.flow_changes_only
+        self._apply_filter()
+        self.flow_cursor = max(bisect_right(self.flow_ids, current) - 1, 0)
+        if self.flow_changes_only and not self.flow_ids:
+            self.message = "changes only: no attribute changes recorded in this trace"
+        else:
+            self.message = ("changes only" if self.flow_changes_only
+                            else "showing all flow steps")
+
+    def _goto_flow_change(self, direction: int) -> None:
+        """Jump to the next/previous attribute-change row in the Flow list."""
+        r = self.flow_cursor + direction
+        while 0 <= r < len(self.flow_ids):
+            i = self.flow_ids[r]
+            event = self.trace.events[i]
+            if event.changed:
+                self.flow_cursor = r
+                if not self.flow_focus:
+                    for pid in event.changed:
+                        lane = self.flow_lane_of.get(pid)
+                        if lane is not None:
+                            self.flow_lane = lane
+                            break
+                return
+            r += direction
+        self.message = ("no later attribute change" if direction > 0
+                        else "no earlier attribute change")
+
     def _flow_row_lines(self, r: int) -> int:
         return 2 if self.flow_rows[self.flow_ids[r]].turn else 1
 
@@ -3154,6 +3233,10 @@ class TraceViewer:
 
     def _flow_diagram(self) -> StyleAndTextTuples:
         if not self.flow_lanes:
+            if any(self.trace.nodes[e.node].stub for e in self.trace.events):
+                return [("class:dim",
+                         " Only library stubs were recorded. Press u to show them, or use "
+                         "Tree/Steps.\n")]
             return [("class:dim", " Nothing was recorded.\n")]
         self._ensure_lane_visible()
         margin, lane_w, n, label_w = self._flow_geometry()
@@ -4210,6 +4293,22 @@ class TraceViewer:
             self.flow_cursor = max(bisect_right(self.flow_ids, current) - 1, 0)
             self.message = ("showing every step" if self.flow_show_folded
                             else "hiding trivial steps (return None, __init__ returns, chain echoes)")
+
+        @fl.add("C")
+        def _(event):
+            self._flow_toggle_changes()
+
+        @fl.add("n")
+        def _(event):
+            self._goto_flow_change(+1)
+
+        @fl.add("N")
+        def _(event):
+            self._goto_flow_change(-1)
+
+        @fl.add("u")
+        def _(event):
+            self._flow_toggle_library()
 
         @fl.add("enter", filter=has_events)
         def _(event):

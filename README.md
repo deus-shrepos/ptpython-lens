@@ -106,7 +106,7 @@ F9 opens the most recent exception. The left side shows the exception, one line 
 | 1 | Summary | The result, tasks, elapsed time, where time went, errors and where they were caught, wait graph, marks and bookmarks, and an outline. |
 | 2 | Tree | Every call under its caller, with total and self time, a bar for its share of the run, its arguments and its outcome. |
 | 3 | Steps | Every recorded step in order: time, gap since the previous step (slow gaps highlighted), event, thread/task, function and value. The side pane shows source (highlighted), bytecode, stack, locals (changed values marked), tasks and marks. |
-| 4 | Flow | A sequence diagram: one lifeline per object and per task (or per coroutine with `e`), arrows for calls, returns, yields and resumes, turn separators for the scheduler, and `◆` where attributes changed. |
+| 4 | Flow | A sequence diagram: one lifeline per object and per task (or per coroutine with `e`), arrows for calls, returns, yields and resumes, turn separators for the scheduler, and `◆` where attributes changed. Library stubs are hidden by default; see “Flow navigation” below. |
 | 5 | Objects | Each object of your own classes: creator, holders, and each attribute's history with the step and statement of every change. |
 | 6 | Timeline | One lane per task and per thread: run/wait spans, thread name in multi-thread traces, awaited objects, wait-for edges, overlap and critical wait chain. |
 | 7 | Profile | Self time, total time and call count per function, including C functions when C calls are recorded, sortable with `s`. |
@@ -133,6 +133,16 @@ F9 opens the most recent exception. The left side shows the exception, one line 
 | `Ctrl-E` | open the exception chain when this trace is attached to an exception |
 | `S` | settings for the next recording |
 | `q` | close the viewer |
+
+### Flow navigation and decluttering
+
+Flow is designed to show messages between objects and tasks, not the internals of every library call:
+
+- **Library stubs are hidden in Flow by default**, even when `library_stubs` was on for the recording. This keeps stub lifelines out of the diagram. Press **u** to show them in Flow (for example, to select a library stub and press `i` to focus its module). Tree, Steps and Profile still always show the stubs.
+- **n / N** jump to the next / previous attribute change. When the whole diagram is shown, the jump also selects the lifeline of the object that changed, so the state pane follows the switch. With **f** (only the selected lifeline) active, it stays on that lifeline.
+- **C** filters Flow to attribute-change rows only. Combine it with `n`/`N` to walk through changes without the intervening calls.
+- Attribute-change events (usually statements) are shown in Flow even when the `s` statement toggle is off; otherwise the `◆` markers would disappear when line recording is on.
+- **f** shows only the selected lifeline, **e** expands await chains into per-coroutine lifelines, and **r** shows the trivial rows (returns of `None`, `__init__` returns, await-chain echoes).
 
 The **settings panel** (`S`) edits the next recording while you are looking at the last one:
 
@@ -204,7 +214,7 @@ Suppression works as before. Press `x` on a row in Tree, Steps, Flow or Profile,
 
 or use `i` in the settings panel. Focus patterns can also be filename globs. Focused library code is recorded normally, while unfocused libraries remain opaque. The config argument `_install_tracing(..., focus=("asyncio",))` sets starting focus patterns; `include_libraries=True` records every library.
 
-To find a library call you want to inspect, enable **library stubs** (`tracing.library_stubs = True`, settings `u`, or `_install_tracing(..., library_stubs=True)`). The next recording then contains a call/return outline for library code without its lines or locals. Select a stub in Tree, Steps, Flow, Profile or Source and press `i`: the viewer adds that module/package to `focus`, and the next recording traces it fully. This is the “step into this call” workflow.
+To find a library call you want to inspect, enable **library stubs** (`tracing.library_stubs = True`, settings `u`, or `_install_tracing(..., library_stubs=True)`). The next recording then contains a call/return outline for library code without its lines or locals. Select a stub in Tree, Steps, Profile or Source and press `i`: the viewer adds that module/package to `focus`, and the next recording traces it fully. In Flow, press **u** first to reveal the library-stub rows. This is the “step into this call” workflow.
 
 ## Sampling, memory, threads and asyncio causality
 

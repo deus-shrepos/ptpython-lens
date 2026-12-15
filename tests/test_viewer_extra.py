@@ -166,6 +166,75 @@ def test_library_stub_can_be_focused(viewer, recorder, screen):
     v._node_details()
 
 
+def test_flow_hides_library_stubs_by_default(viewer, recorder, screen):
+    import json
+    ns = {"__name__": "__main__", "json": json}
+    exec(compile("def wrapper():\n    return json.loads('{\"a\": 1}')\n",
+                 "<repl-104>", "exec"), ns)
+    settings = recorder.TraceSettings(library_stubs=True)
+    tracer = recorder.Tracer(settings=settings)
+    tracer.start("wrapper()")
+    ns["wrapper"]()
+    trace = tracer.stop()
+    v = make_viewer(viewer, recorder, screen, trace, settings)
+    v._activate_view("flow")
+    v._apply_filter()
+    assert not v.flow_show_library
+    assert v.flow_lanes
+    assert all(not trace.nodes[trace.events[i].node].stub for i in v.flow_ids)
+    lanes_before = len(v.flow_lanes)
+    v._flow_toggle_library()
+    assert v.flow_show_library
+    assert any(trace.nodes[trace.events[i].node].stub for i in v.flow_ids)
+    assert len(v.flow_lanes) > lanes_before
+    v._flow_toggle_library()
+    assert not v.flow_show_library
+    assert all(not trace.nodes[trace.events[i].node].stub for i in v.flow_ids)
+
+
+def test_flow_changes_only_and_next_change_switches_lifeline(viewer, recorder, rich_trace, screen):
+    trace, settings = rich_trace
+    v = make_viewer(viewer, recorder, screen, trace, settings)
+    v._activate_view("flow")
+    v._apply_filter()
+    assert len([e for e in trace.events if e.changed]) >= 2
+    all_count = len(v.flow_ids)
+    v._flow_toggle_changes()
+    assert v.flow_changes_only and v.flow_ids
+    assert len(v.flow_ids) < all_count
+    assert all(trace.events[i].changed for i in v.flow_ids)
+    v.flow_cursor = 0
+    v._goto_flow_change(+1)
+    if len(v.flow_ids) > 1:
+        assert v.flow_cursor == 1
+    event = trace.events[v.flow_ids[v.flow_cursor]]
+    changed_lanes = {v.flow_lane_of[pid] for pid in event.changed if pid in v.flow_lane_of}
+    if changed_lanes and not v.flow_focus:
+        assert v.flow_lane in changed_lanes
+    v._flow_toggle_changes()
+    assert not v.flow_changes_only
+    assert len(v.flow_ids) == all_count
+
+
+def test_flow_keys_toggle_library_and_changes(viewer, recorder, screen):
+    import json
+    ns = {"__name__": "__main__", "json": json}
+    exec(compile("def wrapper():\n    return json.loads('{\"a\": 1}')\n",
+                 "<repl-105>", "exec"), ns)
+    settings = recorder.TraceSettings(library_stubs=True)
+    tracer = recorder.Tracer(settings=settings)
+    tracer.start("wrapper()")
+    ns["wrapper"]()
+    trace = tracer.stop()
+    with create_pipe_input() as inp:
+        v = viewer.TraceViewer(trace, settings=settings, input=inp, output=screen)
+        inp.send_text("4uCq")
+        v.app.run(handle_sigint=False)
+    assert v.view == "flow"
+    assert v.flow_show_library
+    assert v.flow_changes_only
+
+
 def test_memory_view(viewer, recorder, rich_trace, screen):
     trace, settings = rich_trace
     assert trace.memory is not None
