@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -105,6 +106,71 @@ def test_run_script_and_history_file(session_module, recorder):
         assert s.last is trace
     finally:
         script.unlink(missing_ok=True)
+
+
+def test_run_module_and_entrypoint(session_module, recorder, monkeypatch):
+    s = make_session(session_module, recorder, lines=True)
+    name = f"_lens_target_{uuid.uuid4().hex}"
+    source = Path(__file__).with_name(name + ".py")
+    source.write_text(
+        "VALUE = 7\n"
+        "def main():\n"
+        "    print('called', VALUE)\n"
+        "    return VALUE * 2\n"
+        "if __name__ == '__main__':\n"
+        "    print('main ran')\n",
+        encoding="utf-8",
+    )
+    try:
+        monkeypatch.chdir(source.parent)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            namespace, trace = s.run_module(name, argv=["one"])
+        assert namespace["VALUE"] == 7
+        assert "main ran" in out.getvalue()
+        assert trace.nodes and s.last is trace
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result, trace = s.run_entrypoint(f"{name}:main", argv=["two"])
+        assert result == 14
+        assert "called 7" in out.getvalue()
+        assert trace.nodes and s.last is trace
+        assert sys.argv[0] != f"{name}:main", "sys.argv is restored after a target"
+    finally:
+        source.unlink(missing_ok=True)
+        sys.modules.pop(name, None)
+
+
+def test_cli_run_module_and_entrypoint(monkeypatch):
+    from conftest import load
+    cli = load("trace_cli")
+    name = f"_lens_cli_target_{uuid.uuid4().hex}"
+    source = Path(__file__).with_name(name + ".py")
+    source.write_text(
+        "import sys\n"
+        "VALUE = 3\n"
+        "def main():\n"
+        "    print('entry', VALUE, sys.argv[1:])\n"
+        "if __name__ == '__main__':\n"
+        "    print('module', VALUE, sys.argv[1:])\n",
+        encoding="utf-8",
+    )
+    try:
+        monkeypatch.chdir(source.parent)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(["run", "--module", name, "--lines", "one", "--", "--two"])
+        assert code == 0
+        assert "module 3 ['one', '--two']" in out.getvalue()
+        assert "calls" in out.getvalue()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(["run", "--call", f"{name}:main", "--lines", "--", "three"])
+        assert code == 0
+        assert "entry 3 ['three']" in out.getvalue()
+    finally:
+        source.unlink(missing_ok=True)
+        sys.modules.pop(name, None)
 
 
 def test_sampling_mode_records_samples(session_module, recorder):

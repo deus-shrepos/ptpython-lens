@@ -23,8 +23,10 @@ bytecode, memory, library stubs, C stacks, mode), focus, watchpoints, tracepoint
 stop conditions and suppressions; x suppresses the function on the
 selected row, and i focuses the selected library stub's module.
 At the prompt, `tracing` shows and changes the same settings, and `lens`
-is the session (history, record(), run(), run_script()). F9 opens the
-exception chain and links to a trace when one is attached.
+is the session (history, record(), run(), run_script(), run_module(),
+run_entrypoint()). F9 opens the exception chain and links to a trace when
+one is attached. Use `ptlens shell -m module` (or a script/`--call`) to load
+a whole module or program into this enhanced ptpython.
 Files: trace_recorder.py, trace_session.py, trace_store.py,
 trace_sampling.py and trace_viewer.py next to this config.
 
@@ -831,6 +833,10 @@ def _install_tracing(
         original_eval_async = repl._untraced_eval_async
         repl.eval = eval
         repl.eval_async = eval_async
+        # Make `tracing` and `lens` available before the first prompt command.
+        # Shell launchers (and startup code) can then record a whole program
+        # whose module namespace is the same dictionary the prompt uses.
+        expose_settings()
 
     @repl.add_key_binding("f8")
     def _(event):

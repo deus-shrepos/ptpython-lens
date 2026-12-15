@@ -3,10 +3,13 @@
 One object owns the event tracer, the optional sampling profiler and a bounded
 trace history.  The REPL wrappers and scripts/tests both go through it, so a
 trace is recorded and stored exactly the same way in every environment.
+Scripts, modules and console entry points can be recorded from code or from
+``ptlens run``; ``ptlens shell`` loads one into an interactive ptpython.
 """
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import os
 import runpy
@@ -78,7 +81,8 @@ class TraceSession:
         for name in ("config.py", "trace_session.py", "trace_sampling.py",
                      "trace_store.py", "trace_cli.py", "trace_viewer.py",
                      "exception_viewer.py", "pretty.py", "trace_source.py",
-                     "trace_native.py", "trace_cstacks.py", "pytest_plugin.py"):
+                     "trace_native.py", "trace_cstacks.py", "trace_shell.py",
+                     "pytest_plugin.py"):
             excluded.append(os.path.join(folder, name))
         self.tracer = R.Tracer(settings=settings, exclude_files=tuple(excluded))
         self.mode = "off"
@@ -279,6 +283,70 @@ class TraceSession:
             error = exc
             raise
         finally:
+            trace = self.stop(error)
+        return result, trace
+
+    def run_module(self, module: str, argv: list[str] | None = None,
+                   label: str | None = None):
+        """Record ``python -m module`` and return (module globals, trace)."""
+        module = module.strip()
+        if not module:
+            raise ValueError("module name is empty")
+        old_argv = sys.argv[:]
+        cwd = os.getcwd()
+        # ``python -m`` puts the working directory first on sys.path; the
+        # console-script launcher does not.
+        added = not sys.path or sys.path[0] != cwd
+        if added:
+            sys.path.insert(0, cwd)
+        sys.argv = [module] + list(argv or [])
+        self.start(label or f"-m {module}")
+        error = None
+        try:
+            namespace = runpy.run_module(module, run_name="__main__", alter_sys=True)
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            sys.argv = old_argv
+            if added:
+                try:
+                    sys.path.remove(cwd)
+                except ValueError:
+                    pass
+            trace = self.stop(error)
+        return namespace, trace
+
+    def run_entrypoint(self, spec: str, argv: list[str] | None = None,
+                       label: str | None = None):
+        """Record a console entry point ``module:qualname`` and return (result, trace)."""
+        module_name, separator, qualname = spec.partition(":")
+        if not separator or not module_name.strip() or not qualname.strip():
+            raise ValueError("entry point must look like package.module:function")
+        old_argv = sys.argv[:]
+        cwd = os.getcwd()
+        added = not sys.path or sys.path[0] != cwd
+        if added:
+            sys.path.insert(0, cwd)
+        sys.argv = [spec] + list(argv or [])
+        self.start(label or spec)
+        error = None
+        try:
+            module = importlib.import_module(module_name.strip())
+            target = module
+            for part in qualname.strip().split("."):
+                target = getattr(target, part)
+            result = target()
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            sys.argv = old_argv
+            if added:
+                try:
+                    sys.path.remove(cwd)
+                except ValueError:
+                    pass
             trace = self.stop(error)
         return result, trace
 

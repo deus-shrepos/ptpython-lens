@@ -8,6 +8,7 @@ A [ptpython](https://github.com/prompt-toolkit/ptpython) configuration that turn
 - **Trace history, save/load, HTML/Markdown export and before/after diffs.**
 - **Watchpoints, conditional tracepoints and stop conditions** for narrowing a recording to the interesting moment.
 - **A programmatic API, `ptlens` command line and pytest plugin** that use the same recorder outside the REPL.
+- **Run any script, module or console entry point** under the tracer, or load it into an interactive enhanced ptpython shell with its globals and F7/F8/F9 available.
 - **OS visibility:** Python-visible audited actions (portable), Linux/WSL syscalls imported from `strace`, and bytecode-generation (`compile()`) cost per command.
 - **CPython-internal C stacks:** Linux/WSL `perf` samples with native call chains, including interpreter internals, attached to the trace's timeline.
 
@@ -94,6 +95,42 @@ ptpython compiles every command under the name `<stdin>`, so tracebacks cannot s
 - **F7** opens the last trace. An exception raised by a traced command is attached to that trace and stays in history.
 - **F9** opens the last exception. If the exception happened in a traced command, F9 shows `TRACE available (t)`; **t** opens the viewer at the selected frame's step. In the trace viewer, **Ctrl-E** goes back to the exception chain.
 - The last trace is also available at the prompt as `_trace`; the session is `lens`, and the shared settings object is `tracing`.
+
+## Running files, modules and whole programs
+
+`ptlens run` and `ptlens profile` target three kinds of program:
+
+```sh
+ptlens run script.py --lines --html report.html
+ptlens run -m package.module --c-stacks --json trace.json
+ptlens run --call package.module:main -- arg1 arg2
+ptlens profile -m package.module --speedscope profile.json
+```
+
+- A path records the script file.
+- `-m` runs a module as `__main__`, exactly like `python -m` (packages use their `__main__.py`).
+- `--call package.module:function` imports the module and calls a console entry point. Target arguments after the target (or after `--`) become `sys.argv[1:]`.
+
+Scripts, modules and entry points are recorded with the same trace history, views and exports as prompt commands. The working directory is put first on `sys.path` for `-m`/`--call`, so local modules resolve.
+
+### An interactive ptpython for any module or program
+
+`ptlens shell` opens the same enhanced ptpython shell, with the target already loaded:
+
+```sh
+ptlens shell script.py
+ptlens shell -m package.module
+ptlens shell --call package.module:main
+ptlens shell -m package.module --trace
+```
+
+- A script or module runs in the shell's own `__main__` namespace, so its top-level variables, classes and functions are available at the prompt.
+- `--call` imports the module and calls the entry point; the module's names are also available in the shell.
+- `--trace` records the initial run before the prompt appears. Press F7 afterwards to inspect it; an uncaught target exception is left in F9 (`sys.last_exc`). Without `--trace`, the target only populates the shell and you can use F8 for later commands.
+- The shell always loads the ptpython-lens configuration. It uses the user's installed config if present, otherwise the packaged config.
+- Target arguments follow the target; put `--` before arguments that could otherwise be parsed as ptlens options.
+
+For a plain script, ptpython's own `ptpython -i script.py` behaves similarly but has no module/entry-point support and does not trace the initial run.
 
 ## Exception explorer (F9)
 
@@ -357,19 +394,27 @@ with settings.record("solve") as rec:      # context blocks get line events
 
 result, trace = session.run(worker, 3)     # record one callable
 namespace, trace = session.run_script("script.py")
+namespace, trace = session.run_module("package.module", argv=["--flag"])
+result, trace = session.run_entrypoint("package.module:main", argv=[])
+
+from ptpython_config import launch_shell
+launch_shell("module", "package.module", trace=True)   # interactive shell
 ```
 
 `TraceSettings.record(label)` is a shortcut for `session.record(label)` on the attached session. It is a context manager; the handle has a `.trace` attribute after the block exits. Context blocks force line events so statements in the already-running frame are visible; this does not change the `lines` setting for future runs.
 
 Other useful settings: `.c_calls`, `.lines`, `.bytecode`, `.memory`, `.audit`, `.audit_patterns`, `.c_stacks`, `.perf_hz`, `.mode` (`"events"`, `"sample"`, `"both"`), `.max_events`, `.focus`, `.watchpoints`, `.tracepoints`, `.stop_conditions`, `.suppress`, `.include_libraries`, `.library_stubs`, plus `.add`, `.add_watch`, `.tracepoint`, `.focus_on`, `.stop_when` and their removal methods. A recorded `Trace` carries `.compile_events`, `.os_events`, `.c_stacks`, `.c_stack_error` and `.wall_start_ns`; `session.attach_strace(path)` merges a strace log into `.last`, and `session.attach_cstacks(path)` merges perf.data or `perf script` text.
 
-The session exposes `.mode` (`off`/`next`/`on`), `.cycle_arm()`, `.start()`, `.stop()`, `.history`, `.last`, `.last_exception`, `.previous_trace()`, `.next_trace()`, `.select()`, `.store`, `.record()`, `.run()` and `.run_script()`. `session.close()` releases the recorder.
+The session exposes `.mode` (`off`/`next`/`on`), `.cycle_arm()`, `.start()`, `.stop()`, `.history`, `.last`, `.last_exception`, `.previous_trace()`, `.next_trace()`, `.select()`, `.store`, `.record()`, `.run()`, `.run_script()`, `.run_module()` and `.run_entrypoint()`. `session.close()` releases the recorder. Use `ptlens shell` or `trace_shell.launch_shell()` when the target should keep its globals at an interactive prompt.
 
-The `ptlens` command can record scripts with the same options:
+The `ptlens` command can record scripts, modules and entry points with the same options:
 
 ```sh
 ptlens run examples/tinykernel.py --lines --watch task.state --focus asyncio
+ptlens run -m mypackage.cli --c-stacks --json trace.json
+ptlens run --call mypackage.cli:main -- --help
 ptlens profile long_job.py --speedscope profile.json --html profile.html
+ptlens shell -m mypackage.cli --trace
 ptlens view trace.json
 ptlens export trace.json --html report.html
 ptlens diff before.json after.json
@@ -405,6 +450,8 @@ The hook records `pytest_runtest_call` with a two-trace history and no autosave;
 - Wait-for edges are direct asyncio Task waits visible through the task's future waiter; `gather`, `wait_for`, shields and arbitrary futures may appear as opaque futures. The critical chain is a sampled wait chain, not a scheduler analysis.
 - Sampling mode can miss short commands, and its effective interval on Windows is limited by timer resolution and GIL scheduling. Memory recording is performed by the event tracer, not in sample-only mode.
 - Saved traces do not preserve code objects, so bytecode details are unavailable after reload.
+- `--call module:function` invokes a synchronous, zero-argument entry point (the usual console-script shape); arguments are read from `sys.argv`. Async entry points and functions requiring positional arguments are not wrapped automatically.
+- `ptlens shell` loads the target before the prompt. It is not an attach mode for an already running process; use the programmatic API or the external strace/perf import paths for that.
 - Audit events are Python-visible actions, not raw syscalls. The audit hook is permanent once installed (it only forwards while an audit-enabled trace is active), because `sys.addaudithook` cannot be removed.
 - Native syscall import currently supports Linux/WSL `strace` logs only. Windows ETW/WPR/Procmon import and driver/kernel-function tracing are not implemented. WSL attaching to an already running ptpython may be restricted by `ptrace_scope`; launching under strace (`ptlens run --strace` or `strace ... ptpython`) is the reliable route.
 - CPython-internal C stacks are sampled through Linux/WSL `perf` (`cpu-clock:u`, user-space call chains), not instrumented per call. Windows has no live perf backend yet. Kernel stacks and driver/IRP internals are separate from these user-space perf samples; kernel call chains may need privilege and are not imported by the default `perf record` command.
@@ -450,6 +497,7 @@ ptpython_config/
   trace_store.py        JSON codec, history store, HTML/Markdown export, diff
   trace_native.py       strace log parser and syscall-to-trace alignment
   trace_cstacks.py      perf C-stack sampler, perf script parser and alignment
+  trace_shell.py        interactive ptpython shell preloaded with a target
   trace_viewer.py       F7 viewer, all ten views and overlays
   trace_source.py       shared Pygments highlighting
   exception_viewer.py   F9 explorer and trace cross-link

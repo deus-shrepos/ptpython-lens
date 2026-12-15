@@ -97,6 +97,8 @@ def test_tracing_hooks_record_a_command(cfg, monkeypatch):
                           get_globals=lambda: namespace, get_locals=lambda: namespace,
                           color_depth=ColorDepth.DEPTH_24_BIT)
         run_config(repl, CONFIG)
+        assert "lens" in namespace and "tracing" in namespace, \
+            "settings are exposed before the first prompt command"
         f8 = [b for b in repl.extra_key_bindings.bindings if "f8" in str(b.keys)][-1]
         repl.run_and_show_expression("def sq(x):\n    return x * x\n")
         assert "_trace" not in namespace

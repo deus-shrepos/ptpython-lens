@@ -1,4 +1,4 @@
-"""``ptlens`` command line: record a script, view or export saved traces."""
+"""``ptlens`` command line: record scripts/modules/programs, view or export traces."""
 
 from __future__ import annotations
 
@@ -51,6 +51,15 @@ def _make_session(args):
         history_dir=getattr(args, "history_dir", None) or Store.default_history_dir(),
         autosave=getattr(args, "history_dir", None) is not None,
     )
+
+
+def _add_target_options(parser) -> None:
+    parser.add_argument("script", nargs="*",
+                        help="Python file to run; extra words are its arguments")
+    parser.add_argument("-m", "--module", metavar="MODULE",
+                        help="run a module as __main__, like python -m")
+    parser.add_argument("--call", metavar="MODULE:QUALNAME",
+                        help="import and call a console entry point")
 
 
 def _add_recording_options(parser) -> None:
@@ -131,8 +140,25 @@ def _open_viewer(trace, args=None) -> None:
     V.TraceViewer(trace, settings=settings).run()
 
 
+def _target_child_argv(args) -> list[str]:
+    if getattr(args, "module", None):
+        return ["--module", args.module]
+    if getattr(args, "call", None):
+        return ["--call", args.call]
+    return [args.script]
+
+
+def _run_target(session, args):
+    if getattr(args, "module", None):
+        return session.run_module(args.module, argv=args.script_args)
+    if getattr(args, "call", None):
+        return session.run_entrypoint(args.call, argv=args.script_args)
+    return session.run_script(args.script, argv=args.script_args)
+
+
 def _strace_child_args(args, json_path: str) -> list[str]:
-    command = [sys.executable, "-m", "ptpython_config.trace_cli", "run", args.script]
+    command = ([sys.executable, "-m", "ptpython_config.trace_cli", "run"]
+               + _target_child_argv(args))
     if args.mode != "events":
         command += ["--mode", args.mode]
     for flag, attribute in (
@@ -203,7 +229,7 @@ def _cmd_run(args) -> int:
         return _run_with_strace(args)
     session = _make_session(args)
     try:
-        session.run_script(args.script, argv=args.script_args)
+        _run_target(session, args)
     except SystemExit as error:
         code = error.code if isinstance(error.code, int) else 0
     except BaseException:
@@ -269,6 +295,19 @@ def _cmd_import_native(args) -> int:
     return 0
 
 
+def _cmd_shell(args) -> int:
+    shell = _sibling("trace_shell")
+    kind = target = None
+    if getattr(args, "module", None):
+        kind, target = "module", args.module
+    elif getattr(args, "call", None):
+        kind, target = "call", args.call
+    elif getattr(args, "script", None):
+        kind, target = "script", args.script
+    shell.launch_shell(kind, target, argv=args.script_args, trace=args.trace)
+    return 0
+
+
 def _cmd_import_cstacks(args) -> int:
     Store = _sibling("trace_store")
     C = _sibling("trace_cstacks")
@@ -313,13 +352,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ptlens", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    run = sub.add_parser("run", help="record a Python script")
-    run.add_argument("script")
+    run = sub.add_parser("run", help="record a Python script or module")
+    _add_target_options(run)
     _add_recording_options(run)
     run.set_defaults(func=_cmd_run)
 
-    profile = sub.add_parser("profile", help="sample-profile a Python script")
-    profile.add_argument("script")
+    profile = sub.add_parser("profile", help="sample-profile a Python script or module")
+    _add_target_options(profile)
     profile.add_argument("--speedscope", metavar="FILE")
     profile.add_argument("--html", metavar="FILE")
     profile.add_argument("--view", action="store_true")
@@ -331,6 +370,13 @@ def build_parser() -> argparse.ArgumentParser:
                          suppress=[], watch=[], stop=[], tracepoint=[], max_events=50_000,
                          history_dir=None, md=None, json=None, audit=False,
                          audit_pattern=[], c_stacks=False, perf_hz=99)
+
+    shell = sub.add_parser("shell",
+                           help="open ptpython with a script/module loaded")
+    _add_target_options(shell)
+    shell.add_argument("--trace", action="store_true",
+                       help="record the initial target run before the prompt")
+    shell.set_defaults(func=_cmd_shell)
 
     view = sub.add_parser("view", help="open a saved trace")
     view.add_argument("trace")
@@ -380,12 +426,30 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args, extras = parser.parse_known_args(argv)
-    if args.command in ("run", "profile"):
-        # Extra words after (or after options following) the script are the
-        # script's own argv; ptlens options may appear before or after it.
+    if args.command in ("run", "profile", "shell"):
+        # Extra words after (or after options following) the target are the
+        # target's own argv; ptlens options may appear before or after it.
         # argparse keeps a leading "--" separator in extras when options
-        # preceded it; it is not an argument for the script.
-        args.script_args = extras[1:] if extras and extras[0] == "--" else extras
+        # preceded it; it is not an argument for the target.
+        extras = extras[1:] if extras and extras[0] == "--" else extras
+        positional = list(getattr(args, "script", None) or [])
+        if getattr(args, "module", None) or getattr(args, "call", None):
+            args.script_args = positional + extras
+            args.script = None
+        else:
+            args.script = positional[0] if positional else None
+            args.script_args = positional[1:] + extras
+        targets = sum(bool(getattr(args, name, None))
+                      for name in ("script", "module", "call"))
+        if args.command == "shell":
+            if targets > 1:
+                parser.error("give at most one of script, --module and --call")
+            if targets == 0 and args.script_args:
+                parser.error("arguments were given without a target")
+            if targets == 0 and getattr(args, "trace", False):
+                parser.error("--trace needs a shell target")
+        elif targets != 1:
+            parser.error("give exactly one of script, --module and --call")
     elif extras:
         parser.error("unrecognized arguments: " + " ".join(extras))
     if getattr(args, "profile", False) and args.mode != "sample":
