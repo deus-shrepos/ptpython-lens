@@ -9,7 +9,7 @@ import sys
 import pytest
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.key_binding.vi_state import InputMode
-from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output import ColorDepth, DummyOutput
 from ptpython.python_input import PythonInput
 from ptpython.repl import PythonRepl, run_config
 
@@ -31,7 +31,7 @@ def cfg():
 def type_keys(cfg, initial: str, keys: str, cursor: int = 0, mode: str = "Helix"):
     """Type keys in normal mode; return (text, selected text, input mode, clipboard)."""
     with create_pipe_input() as inp:
-        pi = PythonInput(input=inp, output=DummyOutput())
+        pi = PythonInput(input=inp, output=DummyOutput(), color_depth=ColorDepth.DEPTH_24_BIT)
         cfg.configure(pi)
         cfg.set_editing_mode(pi, mode)
         app = pi.app
@@ -70,6 +70,7 @@ def type_keys(cfg, initial: str, keys: str, cursor: int = 0, mode: str = "Helix"
         ("hello", "vlld", 0, "lo", None),
         ("hello", "%rz", 0, "zzzzz", None),
         ("foo bar", "2w", 0, "foo bar", "bar"),
+        ("foo bar baz", "vww", 0, "foo bar baz", "foo bar "),
     ],
 )
 def test_helix_keys(cfg, initial, keys, cursor, text, selection):
@@ -88,12 +89,16 @@ def test_vi_mode_is_plain_vi(cfg):
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="tracing needs 3.12+")
-def test_tracing_hooks_record_a_command():
+def test_tracing_hooks_record_a_command(cfg, monkeypatch):
+    monkeypatch.setenv("PTPYTHON_LENS_HISTORY_DIR", "0")
     namespace: dict = {}
     with create_pipe_input() as inp:
         repl = PythonRepl(input=inp, output=DummyOutput(),
-                          get_globals=lambda: namespace, get_locals=lambda: namespace)
+                          get_globals=lambda: namespace, get_locals=lambda: namespace,
+                          color_depth=ColorDepth.DEPTH_24_BIT)
         run_config(repl, CONFIG)
+        assert "lens" in namespace and "tracing" in namespace, \
+            "settings are exposed before the first prompt command"
         f8 = [b for b in repl.extra_key_bindings.bindings if "f8" in str(b.keys)][-1]
         repl.run_and_show_expression("def sq(x):\n    return x * x\n")
         assert "_trace" not in namespace
@@ -101,7 +106,7 @@ def test_tracing_hooks_record_a_command():
         class Event:
             app = None
 
-        f8.handler(Event())  # recording on
+        f8.handler(Event())  # record the next command
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             repl.run_and_show_expression("sum(sq(i) for i in range(3))")
@@ -109,5 +114,29 @@ def test_tracing_hooks_record_a_command():
         trace = namespace["_trace"]
         assert [n.name for n in trace.nodes if n.name == "sq"] == ["sq"] * 3
         assert not any(n.filename == CONFIG for n in trace.nodes), "the config's own wrappers are not traced"
-        assert repr(namespace["tracing"]).startswith("tracing: records calls")
+        assert trace.compile_events, "ptpython's command compile is timed"
+        assert any(c.source_preview.startswith("sum(sq(i)") for c in trace.compile_events)
+        assert repr(namespace["tracing"]).startswith("tracing: events mode; records calls")
+        session = namespace["lens"]
+        assert session.mode == "off", "record-next disarms itself after one command"
+        assert session.history[-1] is trace
+        assert namespace["_trace"] is trace
+        # F8 is a three-state cycle: off -> next -> on -> off.
         f8.handler(Event())
+        assert session.mode == "next"
+        f8.handler(Event())
+        assert session.mode == "on"
+        f8.handler(Event())
+        assert session.mode == "off"
+
+        # A failed traced command keeps its exception attached to the trace,
+        # which is what F9 uses to offer Ctrl-E / t back to F7.
+        f8.handler(Event())
+        with contextlib.redirect_stdout(io.StringIO()):
+            repl.run_and_show_expression("raise ValueError('bad')")
+        exc = session.last_exception
+        failed_trace = session.last
+        assert isinstance(exc, ValueError)
+        assert cfg._trace_for_exception(session, exc) is failed_trace
+        assert namespace["_trace"] is failed_trace
+        assert any(n.exception for n in failed_trace.nodes)

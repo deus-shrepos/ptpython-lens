@@ -6,14 +6,18 @@ n/p to switch) and the traceback as a table (j/k to move). Right: source
 around the selected frame's line and its locals with their types.
 
 Works on Python 3.10+ and needs no recording: a traceback keeps every frame
-and its variables alive.
+and its variables alive. When the exception has an attached trace (recorded
+by F8), t opens F7 at the selected frame's step; the trace viewer's Ctrl-E
+returns here. Source lines are syntax highlighted when Pygments is present.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import linecache
 import os
 import reprlib
+import sys
 import sysconfig
 from dataclasses import dataclass
 from types import FrameType, TracebackType
@@ -22,12 +26,28 @@ from prompt_toolkit.application import Application
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Layout, VSplit, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.styles import Style
 
 __all__ = ["ExceptionViewer"]
+
+
+def _load_helper(name: str):
+    module_name = f"_ptpython_config_{name}"
+    module = sys.modules.get(module_name)
+    if module is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{name}.py")
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+SOURCE = _load_helper("trace_source")
 
 
 def real_loc(filename: str, line: int | None = None) -> str:
@@ -60,6 +80,17 @@ STYLE = Style.from_dict(
         "current": "#ffd75f bold",
         "lib": "#888888",
         "colhead": "#888888 underline",
+        "syn.keyword": "#ff79c6",
+        "syn.builtin": "#8be9fd",
+        "syn.def": "#50fa7b",
+        "syn.string": "#f1fa8c",
+        "syn.number": "#bd93f9",
+        "syn.comment": "#6272a4",
+        "syn.operator": "#ffb86b",
+        "syn.decorator": "#ffb86b",
+        "syn.class": "#8be9fd",
+        "syn.self": "#f8f8f2 italic",
+        "syn.const": "#bd93f9",
     }
 )
 
@@ -174,23 +205,37 @@ def collect_exceptions(exc: BaseException) -> list[ExceptionInfo]:
 
 
 class ExceptionViewer:
-    def __init__(self, exc: BaseException, input=None, output=None) -> None:
+    def __init__(self, exc: BaseException, input=None, output=None, trace=None) -> None:
         self.chain = collect_exceptions(exc)
         self.final = exc
+        self.trace = trace
         self.exc_index = next(
             (i for i, info in enumerate(self.chain) if info.exc is exc),
             len(self.chain) - 1,
         )
         self.frame_index = self._default_frame()
+        self._source_cache: dict[str, tuple[list[str], list[list[tuple[str, str]]]]] = {}
         self.app: Application[None] = Application(
             layout=self._create_layout(),
             key_bindings=self._create_key_bindings(),
             style=STYLE,
             full_screen=True,
-            mouse_support=False,
+            mouse_support=True,
             input=input,
             output=output,
         )
+
+    def _source_lines(self, filename: str, globals):
+        cached = self._source_cache.get(filename)
+        if cached is None:
+            lines = linecache.getlines(filename, globals) or linecache.getlines(filename)
+            text = "".join(lines)
+            cached = (text.splitlines(), SOURCE.lex_lines(text))
+            self._source_cache[filename] = cached
+        return cached
+
+    async def run_async(self, **kwargs):
+        return await self.app.run_async(**kwargs)
 
     @property
     def current(self) -> ExceptionInfo:
@@ -226,12 +271,15 @@ class ExceptionViewer:
     def _header(self) -> StyleAndTextTuples:
         n = len(self.chain)
         where = f"   exception {self.exc_index + 1} of {n}" if n > 1 else ""
-        return [("bold", f" {format_exception(self.final)[:90]}"), ("", where)]
+        trace = "   TRACE available (t)" if self.trace is not None else ""
+        return [("bold", f" {format_exception(self.final)[:90]}"), ("", where + trace)]
 
     def _footer(self) -> StyleAndTextTuples:
         keys = " j/k frame  g/G outermost/innermost"
         if len(self.chain) > 1:
             keys += "  n/p exception"
+        if self.trace is not None:
+            keys += "  t open trace"
         return [("", keys + "  q quit")]
 
     def _relation(self, index: int) -> str:
@@ -322,15 +370,23 @@ class ExceptionViewer:
             ("class:dim", f"  {real_loc(f.filename, f.lineno)}\n\n"),
             ("class:title", " Source\n"),
         ]
-        lines = linecache.getlines(f.filename, f.frame.f_globals)
+        lines, lexed = self._source_lines(f.filename, f.frame.f_globals)
         if lines:
             lo = max(f.lineno - SOURCE_CONTEXT, 1)
             hi = min(f.lineno + SOURCE_CONTEXT, len(lines))
             num_w = len(str(hi))
             for n in range(lo, hi + 1):
-                text = lines[n - 1].rstrip("\n")
-                style = "class:current" if n == f.lineno else "class:dim"
-                out.append((style, f"  {n:>{num_w}}  {text}\n"))
+                here = n == f.lineno
+                out.append(("class:current" if here else "class:dim",
+                            f"  {n:>{num_w}} {'>' if here else ' '} "))
+                tokens = lexed[n - 1] if n - 1 < len(lexed) else []
+                if not tokens:
+                    tokens = [("", lines[n - 1])]
+                for style, text in tokens:
+                    if here:
+                        style = (style + " class:current") if style else "class:current"
+                    out.append((style, text))
+                out.append(("", "\n"))
         else:
             out.append(("class:dim", "  not available (exec'd or generated code)\n"))
 
@@ -376,13 +432,26 @@ class ExceptionViewer:
 
         @kb.add("j")
         @kb.add("down")
+        @kb.add(Keys.ScrollDown)
         def _(event):
             move(event.arg)
 
         @kb.add("k")
         @kb.add("up")
+        @kb.add(Keys.ScrollUp)
         def _(event):
             move(-event.arg)
+
+        @kb.add("t")
+        def _(event):
+            if self.trace is None:
+                return
+            frames = self.current.frames
+            if frames and 0 <= self.frame_index < len(frames):
+                frame = frames[self.frame_index]
+                event.app.exit(result=("trace", frame.name, frame.lineno))
+            else:
+                event.app.exit(result="trace")
 
         @kb.add("g")
         def _(event):
