@@ -10,11 +10,12 @@ object and ``lens`` session the configuration exposes.  The CLI entry point is
 ``ptlens``.
 """
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "__version__", "TraceSession", "TraceSettings", "Tracer", "TraceViewer",
-    "ExceptionViewer", "launch_shell",
+    "ExceptionViewer", "LiveInspector", "LiveSnapshot", "collect_snapshot",
+    "launch_shell",
 ]
 
 
@@ -31,6 +32,9 @@ def __getattr__(name):
     if name == "ExceptionViewer":
         from .exception_viewer import ExceptionViewer
         return ExceptionViewer
+    if name in ("LiveInspector", "LiveSnapshot", "collect_snapshot"):
+        from . import trace_live
+        return getattr(trace_live, name)
     if name == "launch_shell":
         from .trace_shell import launch_shell
         return launch_shell

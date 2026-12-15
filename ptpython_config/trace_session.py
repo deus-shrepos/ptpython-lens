@@ -82,7 +82,7 @@ class TraceSession:
                      "trace_store.py", "trace_cli.py", "trace_viewer.py",
                      "exception_viewer.py", "pretty.py", "trace_source.py",
                      "trace_native.py", "trace_cstacks.py", "trace_shell.py",
-                     "pytest_plugin.py"):
+                     "trace_live.py", "pytest_plugin.py"):
             excluded.append(os.path.join(folder, name))
         self.tracer = R.Tracer(settings=settings, exclude_files=tuple(excluded))
         self.mode = "off"
