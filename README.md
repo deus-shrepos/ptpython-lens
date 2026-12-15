@@ -185,10 +185,12 @@ F9 opens the most recent exception. The left side shows the exception, one line 
 Flow is designed to show messages between objects and tasks, not the internals of every library call:
 
 - **Library stubs are hidden in Flow by default**, even when `library_stubs` was on for the recording. This keeps stub lifelines out of the diagram. Press **u** to show them in Flow (for example, to select a library stub and press `i` to focus its module). Tree, Steps and Profile still always show the stubs.
+- **The line above the rows always explains what is shown**: `rows N/M`, the change count, the focused lifeline, and which categories are hidden (`library stubs (u)`, `trivial returns (r)`, `non-change lines (s)`, …). Step numbers therefore make sense even when rows are filtered out.
 - **n / N** jump to the next / previous attribute change. When the whole diagram is shown, the jump also selects the lifeline of the object that changed, so the state pane follows the switch. With **f** (only the selected lifeline) active, it stays on that lifeline.
 - **C** filters Flow to attribute-change rows only. Combine it with `n`/`N` to walk through changes without the intervening calls.
 - Attribute-change events (usually statements) are shown in Flow even when the `s` statement toggle is off; otherwise the `◆` markers would disappear when line recording is on.
-- **f** shows only the selected lifeline, **e** expands await chains into per-coroutine lifelines, and **r** shows the trivial rows (returns of `None`, `__init__` returns, await-chain echoes).
+- **f** shows only the selected lifeline, **e** expands await chains into per-coroutine lifelines, and **r** shows the trivial rows (returns of `None`, `__init__` returns, await-chain echoes). **h/l** or **[ ]** select a lifeline; **Enter** opens the selected row in Steps.
+- A selected row is marked with `▸` as well as a highlight. For a suspended task/coroutine the state pane says what it is waiting on. The `?` guide has a dedicated **Flow at a glance** section explaining lifelines, arrows, turns, markers and defaults.
 
 The **settings panel** (`S`) edits the next recording while you are looking at the last one:
 

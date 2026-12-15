@@ -176,7 +176,7 @@ VIEW_SHORT_KEYS = {
     "summary": "j/k scroll",
     "tree": "j/k  h/l fold  Enter steps",
     "steps": "j/k step  o/u  n/N call  Enter steps",
-    "flow": "j/k  [ ]  f  n/N  C  e  r  u  Enter",
+    "flow": "j/k  h/l or [ ]  f  n/N  C  e  r  u  Enter",
     "objects": "j/k  [ ] attribute  Enter Flow",
     "timeline": "j/k lane  h/l run  Enter steps",
     "profile": "j/k  s sort  Enter tree",
@@ -1649,14 +1649,6 @@ class TraceViewer:
             extra.append(("class:mark", "   marked only"))
         if self.bookmarks or self.notes:
             extra.append(("class:mark", f"   ★{len(self.bookmarks)} note {len(self.notes)}"))
-        if self.view == "flow":
-            changes = sum(1 for e in self.trace.events if e.changed)
-            if changes:
-                extra.append(("class:changed", f"   ◆ {plural(changes, 'change')}"))
-            if self.flow_changes_only:
-                extra.append(("class:filter", "   changes only"))
-            if self.flow_show_library:
-                extra.append(("class:dim", "   library stubs shown"))
         if self.hidden_nodes:
             extra.append(("class:hidden", f"   {len(self.hidden_nodes)} calls suppressed (S)"))
         if self.message:
@@ -1690,7 +1682,7 @@ class TraceViewer:
         if self.show_value:
             return [("", " j/k scroll   y copy via terminal clipboard   v/Esc close")]
         view_keys = {
-            "flow": "j/k step  [ ] lifeline  f only it" + (" (on)" if self.flow_focus else "")
+            "flow": "j/k step  h/l or [ ] lifeline  f only it" + (" (on)" if self.flow_focus else "")
                     + "  n/N changes  C only changes" + (" (on)" if self.flow_changes_only else "")
                     + "  e " + ("expand chains" if self.flow_collapse else "group by task")
                     + "  r " + ("hide" if self.flow_show_folded else "show") + " trivial"
@@ -2205,6 +2197,22 @@ class TraceViewer:
         for name in VIEWS:
             raw("", f"{key_for[name]:<2} {VIEW_TITLES.get(name, name.capitalize()):<10} "
                     f"{VIEW_SUMMARIES[name]}")
+        heading("Flow at a glance")
+        raw("", "A sequence diagram, not a timeline: vertical order is event order; "
+                "horizontal position is only lifeline order. Solid arrows are calls/resumes, "
+                "dashed arrows are returns/yields; the ▶ points at the receiver.")
+        raw("", "Lifelines are objects, coroutines, tasks or the command. A turn separator "
+                "means a driver (your kernel or asyncio's loop) started or resumed a task. "
+                "┃ marks frames on the call stack; • is work inside one lifeline; ◆ is an "
+                "attribute change.")
+        raw("", "Hidden by default: library stubs (u) and trivial returns/echoes (r). "
+                "Line rows are shown when they change an attribute; s shows all lines. "
+                "C calls are shown when recorded and c toggles them. The status line above "
+                "the rows always says how many rows are shown and what is hidden.")
+        raw("", "Flow keys: j/k row; h/l or [ ] lifeline; f keep only rows touching the "
+                "selected lifeline; e one lifeline per task vs per coroutine; n/N next/"
+                "previous attribute change; C changes only; Enter opens the step. "
+                "▸ marks the selected row.")
         heading("Reading the numbers")
         raw("", "Total time includes calls it made and time spent waiting. Self time is "
                 "only that function's own code and untraced library calls.")
@@ -3715,10 +3723,44 @@ class TraceViewer:
             out.append(("class:dim", fit(" " + "   ".join(more), label_w) if line_no == 0 else ""))
             out.append(("", "\n"))
         out.append(("class:dim", fit(
-            "   ◆ attribute changed   ── call/resume   ┄┄ return/yield   "
-            "┃ on the call stack   • inside one lifeline", width - 1).rstrip() + "\n"))
+            "   ▶ receiver   ── call/resume   ┄┄ return/yield   "
+            "┃ active frame   • inside one lifeline   ◆ change", width - 1).rstrip() + "\n"))
 
-        height = self._body_height() - self._flow_details_height() - 4
+        # Visibility status is generated at the top of the diagram so it is
+        # always visible, no matter which rows are scrolled to. This explains
+        # why step numbers can jump and keeps the command header quieter.
+        shown = len(self.flow_ids)
+        changes = sum(1 for e in self.trace.events if e.changed)
+        status = f" rows {shown}/{len(self.trace.events)}"
+        if changes:
+            status += f"  ◆ {plural(changes, 'change')}"
+        if self.flow_changes_only:
+            status += "  changes only (C)"
+        if self.flow_focus:
+            status += f"  focused on {lanes[self.flow_lane].label} (f)"
+        hidden = []
+        rows = self.flow_rows
+        if not self.flow_show_library and any(row.library for row in rows):
+            hidden.append("library stubs (u)")
+        if not self.flow_show_folded and any(row.folded for row in rows):
+            hidden.append("trivial returns (r)")
+        kinds = self.show.get("flow", {})
+        levels = set(self.trace.levels)
+        events = self.trace.events
+        if "C calls" in levels and not kinds.get("ccall", True) and any(
+                e.kind == "ccall" for e in events):
+            hidden.append("C calls (c)")
+        if "lines" in levels and not kinds.get("line", False) and any(
+                e.kind == "line" and not e.changed for e in events):
+            hidden.append("non-change lines (s)")
+        if "bytecode" in levels and not kinds.get("op", False) and any(
+                e.kind == "op" for e in events):
+            hidden.append("bytecode (b)")
+        if hidden:
+            status += "  hidden: " + ", ".join(hidden)
+        out.append(("class:dim", fit(status, width - 1).rstrip() + "\n"))
+
+        height = self._body_height() - self._flow_details_height() - 5
         self._flow_scroll(height)
         events = self.trace.events
         used = 0
@@ -3770,7 +3812,7 @@ class TraceViewer:
                     cells[x], styles[x] = "◆", "class:changed"
 
             frags: StyleAndTextTuples = [
-                ("class:dim", f" {i + 1:>5} "),
+                ("class:dim", f"{'▸' if r == self.flow_cursor else ' '}{i + 1:>5} "),
                 ("class:time", f"{self._at(e.t_ns):>9}  "),
             ]
             run_style, text = styles[0], cells[0]
@@ -3784,7 +3826,14 @@ class TraceViewer:
             indent = "  " * row.depth if row.internal else ""
             label = fit(" " + indent + row.label, label_w).rstrip()
             frags.append((kind_style, label))
-            frags.extend(self._change_note(i, max(width - margin - diagram_w - len(label) - 1, 0)))
+            change_room = width - margin - diagram_w - label_w - 1
+            if change_room >= 14:
+                frags.extend(self._change_note(i, change_room))
+            elif e.changed:
+                # Keep the row readable when there is no room for the full
+                # "object.attr = value". The selected row shows the detail in
+                # the message pane below.
+                frags.append(("class:changed", " ◆"))
             if r == self.flow_cursor:
                 frags = [(f"{st} class:sel", tx) for st, tx in frags]
             out.extend(frags)
@@ -3848,7 +3897,7 @@ class TraceViewer:
         lane = self.flow_lanes[self.flow_lane]
         width = max(self._size().columns - self._size().columns // 2 - 2, 20)
         out: StyleAndTextTuples = [("class:title", f" {lane.label}"),
-                                   ("class:dim", f"   at step {i + 1}   [ ] other lifeline\n")]
+                                   ("class:dim", f"   at step {i + 1}   h/l or [ ] other lifeline\n")]
         if lane.pid == LOOP_ID:
             out.append(("class:dim", "  asyncio's event loop (not traced). It starts and resumes tasks\n"
                                      "  that no traced code drives.\n"))
@@ -3882,8 +3931,13 @@ class TraceViewer:
             return out
         last = t.events[ids[k]]
         status = {"yield": "suspended (waiting)", "return": "finished", "unwind": "failed"}.get(last.kind, "running")
+        if last.kind == "yield":
+            waiting = self.names.rename(last.value)
+            if waiting and waiting != "None":
+                status = f"suspended, waiting on {waiting}"
         frame = t.nodes[last.node]
-        out.append(("class:dim", f"  {status}; in {frame.name}, locals as of step {ids[k] + 1}\n"))
+        out.append(("class:dim", f"  {fit(status, width - 2).rstrip()}; in {frame.name}, "
+                                  f"locals as of step {ids[k] + 1}\n"))
         name_w = min(max([len(nm) for nm, _ in last.locals] + [4]), 16)
         for nm, value in last.locals[: max(self._flow_details_height() - 3, 3)]:
             out.append(("class:label", f"   {fit(nm, name_w)} "))
