@@ -5,6 +5,8 @@ Linux and WSL location: ~/.config/ptpython/config.py
 Debugging keys
 --------------
 F9 opens the last exception: chained exceptions, frames, source, locals.
+F5 toggles the floating live runtime window: tabs for full stacks, heap
+types, open sockets, tasks/coroutines and open files, refreshed while open.
 Each command is compiled as "<repl-N>" so tracebacks show its source.
 
 Trace viewer
@@ -13,7 +15,8 @@ F8 cycles off -> record the next command -> record every command -> off.
 F7 opens the last trace (Python 3.12+), with views: Summary, Tree, Steps,
 Flow, Objects, Timeline, Profile, Source heat map, Memory, Flame
 (samples), OS (audit/syscalls, key !) and C stacks (perf native stacks,
-key @). H opens trace history; S opens settings; ? opens help.
+key @). H opens trace history; S opens settings; V chooses a view; ? opens
+the scrollable guide.
 `tracing.audit = True` records OS-facing audit events;
 `tracing.c_stacks = True` samples CPython/native C stacks with perf on
 Linux/WSL; `lens.attach_strace(path)` and `lens.attach_cstacks(path)`
@@ -28,7 +31,7 @@ run_entrypoint()). F9 opens the exception chain and links to a trace when
 one is attached. Use `ptlens shell -m module` (or a script/`--call`) to load
 a whole module or program into this enhanced ptpython.
 Files: trace_recorder.py, trace_session.py, trace_store.py,
-trace_sampling.py and trace_viewer.py next to this config.
+trace_sampling.py, trace_live.py and trace_viewer.py next to this config.
 
 Editing modes
 -------------
@@ -323,6 +326,12 @@ def _install_status_bar() -> None:
             if session.mode == "next":
                 label += "-NEXT"
             result.append(("class:status-toolbar.input-mode", f" {label}{extra} "))
+        live = getattr(python_input, "_lens_live", None)
+        if live is not None:
+            if live.visible:
+                result.append(("class:status-toolbar.input-mode", " LIVE "))
+            else:
+                result.append(("class:status-toolbar", " [F5] Live "))
         return result
 
     get_inputmode_fragments._config_original = original
@@ -840,7 +849,20 @@ def _install_tracing(
 
     @repl.add_key_binding("f8")
     def _(event):
-        session.cycle_arm()
+        mode = session.cycle_arm()
+        if mode == "next":
+            message = "Tracing the next command — run it, then press F7."
+        elif mode == "on":
+            message = "Tracing every command — F8 again to turn it off; F7 opens the last trace."
+        else:
+            message = "Tracing off."
+        # Headless tests and bare PythonInput have no running application;
+        # their F8 binding is deliberately silent.
+        try:
+            if getattr(event, "app", None) is not None:
+                notify(message)
+        except Exception:
+            pass
 
     @repl.add_key_binding("f7")
     def _(event):
@@ -962,6 +984,23 @@ def _install_exception_explorer(repl) -> None:
         event.app.create_background_task(show())
 
 
+def _install_live_inspector(repl) -> None:
+    """Add the F5 floating live runtime window to the prompt layout."""
+    # The pane is for the interactive REPL; a bare PythonInput has no eval loop
+    # and no place to put the persistent window.
+    if not hasattr(repl, "eval") or getattr(repl, "_lens_live", None) is not None:
+        return
+    live_module = _load_sibling("trace_live")
+    live = live_module.LiveInspector(repl)
+    if not live.install():
+        return
+    repl._lens_live = live
+
+    @repl.add_key_binding("f5")
+    def _(event):
+        live.toggle()
+
+
 def configure(repl):
     # Completion
     repl.complete_while_typing = True
@@ -994,6 +1033,7 @@ def configure(repl):
     _install_tracing(repl, c_calls=False, lines=False, bytecode=False, suppress=())
     _install_repl_sources(repl)
     _install_exception_explorer(repl)  # F9
+    _install_live_inspector(repl)  # F5
     _install_status_bar()
     set_editing_mode(repl, "Helix")  # "Emacs", "Vi" or "Helix"; F4 cycles.
     repl.cursor_shape_config = "Modal (vi)"  # Bar in insert, block in normal.

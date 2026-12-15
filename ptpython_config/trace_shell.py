@@ -1,6 +1,6 @@
 """Open the enhanced ptpython shell on an existing script, module or entry point.
 
-The shell uses the same ptpython configuration (Helix key mode, F8/F7/F9)
+The shell uses the same ptpython configuration (Helix key mode, F5/F8/F7/F9)
 and can optionally record the initial target run before the prompt appears.
 That is useful for whole programs: run them with ``--trace`` and press F7
 afterwards; without ``--trace`` the target only populates the shell's globals.
@@ -164,7 +164,7 @@ def launch_shell(kind: str | None = None, target: str | None = None, argv=(),
             except Exception:
                 traceback.print_exc()
         # If the user's config is not a ptpython-lens config, install the
-        # packaged one as a fallback so F7/F8/F9 and tracing exist.
+        # packaged one as a fallback so F5/F7/F8/F9 and tracing exist.
         if "lens" not in namespace:
             packaged = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.py")
             if packaged != config_file and os.path.isfile(packaged):

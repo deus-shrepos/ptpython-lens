@@ -17,9 +17,10 @@ Flame     Inclusive sampled stack tree from tracing.mode = "sample"/"both".
 OS        Audit actions and imported syscalls, with args, result and time.
 C stacks  Perf samples with CPython-internal/native C call chains (@ key).
 
-H is trace history, S is settings, v opens the value pager, B/a bookmark
-or note a step, m shows marked steps, : jumps to a step/time, / filters
-with a regular expression, and Ctrl-E links to the exception explorer.
+H is trace history, S is settings, V is the view chooser, ? is the
+scrollable guide, v opens the value pager, B/a bookmark or note a step,
+m shows marked steps, : jumps to a step/time, / filters with a regular
+expression, and Ctrl-E links to the exception explorer.
 """
 
 from __future__ import annotations
@@ -152,6 +153,39 @@ PROFILE_SORTS = ("self", "total", "calls")
 FILTERABLE = ("tree", "steps", "flow", "objects", "profile", "memory", "os",
               "cstacks")
 EIGHTHS = " ▏▎▍▌▋▊▉"
+
+# The short explanations are used both by the `V` chooser and the `?` guide.
+# They are deliberately questions a programmer is likely to ask, not feature
+# names, so the viewer teaches the workflow instead of just listing tabs.
+VIEW_TITLES = {"os": "OS", "cstacks": "C stacks"}
+VIEW_SUMMARIES = {
+    "summary": "The whole story: result, time, concurrency, errors and next steps.",
+    "tree": "What called what, nested, with total and self time for each call.",
+    "steps": "The exact event order; inspect source, values, stack and locals.",
+    "flow": "How control moved between your objects, coroutines and tasks.",
+    "objects": "Who holds your objects and how each attribute changed.",
+    "timeline": "When each task/thread ran, waited, and overlapped with others.",
+    "profile": "Which functions spent the most self time; sort and drill in.",
+    "source": "Which lines ran, how often, and where the time went.",
+    "memory": "Where net Python allocations happened, by line.",
+    "flame": "Sampled Python stack trees (sample or both recording mode).",
+    "os": "Audit actions and imported syscalls: what touched the OS.",
+    "cstacks": "Perf samples of native C stacks, including CPython internals.",
+}
+VIEW_SHORT_KEYS = {
+    "summary": "j/k scroll",
+    "tree": "j/k  h/l fold  Enter steps",
+    "steps": "j/k step  o/u  n/N call  Enter steps",
+    "flow": "j/k  h/l or [ ]  f  n/N  C  e  r  u  Enter",
+    "objects": "j/k  [ ] attribute  Enter Flow",
+    "timeline": "j/k lane  h/l run  Enter steps",
+    "profile": "j/k  s sort  Enter tree",
+    "source": "j/k line  [ ] file  Enter steps",
+    "memory": "j/k allocation  Enter source",
+    "flame": "j/k frame",
+    "os": "j/k event  Enter step",
+    "cstacks": "j/k sample  Enter step",
+}
 
 
 # ================================================================ helpers
@@ -1081,6 +1115,10 @@ class TraceViewer:
 
         self.view = "summary"
         self.show_help = False
+        self.show_views = False
+        self.help_top = 0
+        self.views_cursor = 0
+        self.views_top = 0
         self.searching = False
         self.hidden_events: list[bool] = []
         self._pattern_hits: dict[str, int] = {}
@@ -1590,50 +1628,61 @@ class TraceViewer:
             count = f"{self.trace.sampling.count} samples"
         else:
             count = f"{plural(len(self.trace.nodes), 'call')}, {plural(len(self.trace.events), 'step')}"
-        out: StyleAndTextTuples = [
+        base: StyleAndTextTuples = [
             ("bold", f" {self.command}"),
             ("", f"   {duration(self.span_ns)}, {count}   "),
         ]
         key_for = {name: key for key, name in VIEW_KEYS.items()}
+        tabs: StyleAndTextTuples = []
         for name in VIEWS:
             style = "class:tab.active" if name == self.view and not self.show_help else "class:tab"
-            title = {"os": "OS", "cstacks": "C stacks"}.get(name, name.capitalize())
-            out.append((style, f" {key_for[name]} {title} "))
+            tabs.append((style, f" {key_for[name]} {VIEW_TITLES.get(name, name.capitalize())} "))
+
+        extra: StyleAndTextTuples = []
         if self.trace.sampling is not None:
-            out.append(("class:dim", f"  {self.trace.sampling.count} samples"))
+            extra.append(("class:dim", f"  {self.trace.sampling.count} samples"))
         if self.filter_text:
-            out.append(("", f"   filter: '{self.filter_text}'"))
+            extra.append(("", f"   filter: '{self.filter_text}'"))
         if self.kind_filter:
-            out.append(("class:filter", f"   kind: {self.kind_filter}"))
+            extra.append(("class:filter", f"   kind: {self.kind_filter}"))
         if self.marks_only:
-            out.append(("class:mark", "   marked only"))
+            extra.append(("class:mark", "   marked only"))
         if self.bookmarks or self.notes:
-            out.append(("class:mark", f"   ★{len(self.bookmarks)} note {len(self.notes)}"))
-        if self.view == "flow":
-            changes = sum(1 for e in self.trace.events if e.changed)
-            if changes:
-                out.append(("class:changed", f"   ◆ {plural(changes, 'change')}"))
-            if self.flow_changes_only:
-                out.append(("class:filter", "   changes only"))
-            if self.flow_show_library:
-                out.append(("class:dim", "   library stubs shown"))
+            extra.append(("class:mark", f"   ★{len(self.bookmarks)} note {len(self.notes)}"))
         if self.hidden_nodes:
-            out.append(("class:hidden", f"   {len(self.hidden_nodes)} calls suppressed (S)"))
+            extra.append(("class:hidden", f"   {len(self.hidden_nodes)} calls suppressed (S)"))
         if self.message:
-            out.append(("class:filter", f"   {self.message}"))
-        return out
+            extra.append(("class:filter", f"   {self.message}"))
+
+        def width(parts: StyleAndTextTuples) -> int:
+            return sum(len(text) for _, text in parts)
+
+        columns = self._size().columns
+        # A twelve-entry tab bar cannot fit in an 80-column terminal. Keep it
+        # when it fits; otherwise show only the active view and point at the
+        # `V` chooser. Every view and key remains available.
+        show_tabs = not (self.show_help or self.show_views)
+        if show_tabs and width(base + tabs + extra) <= columns:
+            return base + tabs + extra
+        current = VIEW_TITLES.get(self.view, self.view.capitalize())
+        return (base
+                + [("class:tab.active", f" {key_for[self.view]} {current} "),
+                   ("class:dim", " V views ")]
+                + extra)
 
     def _footer(self) -> StyleAndTextTuples:
         if self.show_settings:
             return [("", " c l b m u A n record levels   p mode   i focus   w watch   t tracepoint   o stop   a suppress   d delete   j/k move   S q Esc close")]
         if self.show_help:
-            return [("", " ? q Esc close help")]
+            return [("", " j/k scroll   g/G top/bottom   ? q Esc close guide")]
+        if self.show_views:
+            return [("", " j/k choose   Enter open view   V q Esc close")]
         if self.show_history:
             return [("", " j/k choose   Enter open   q/Esc close")]
         if self.show_value:
             return [("", " j/k scroll   y copy via terminal clipboard   v/Esc close")]
-        keys = {
-            "flow": "j/k step  [ ] lifeline  f only it" + (" (on)" if self.flow_focus else "")
+        view_keys = {
+            "flow": "j/k step  h/l or [ ] lifeline  f only it" + (" (on)" if self.flow_focus else "")
                     + "  n/N changes  C only changes" + (" (on)" if self.flow_changes_only else "")
                     + "  e " + ("expand chains" if self.flow_collapse else "group by task")
                     + "  r " + ("hide" if self.flow_show_folded else "show") + " trivial"
@@ -1651,21 +1700,29 @@ class TraceViewer:
             "os": "j/k event  Enter nearest Python step",
             "cstacks": "j/k sample  Enter nearest Python step",
         }[self.view]
+        full_keys = view_keys
         if self.view in ("steps", "flow"):
-            keys += "  c s b C calls/lines/bytecode  . , event kind"
+            full_keys += "  c s b C calls/lines/bytecode  . , event kind"
         if self.view in ("tree", "steps", "flow", "profile"):
-            keys += "  x suppress"
+            full_keys += "  x suppress"
         if self.view in ("tree", "steps", "flow", "profile", "source"):
-            keys += "  i focus module"
+            full_keys += "  i focus module"
         if self.view in FILTERABLE:
-            keys += "  / filter" + ("  Esc clear" if self.filter_text else "")
-        keys += "  m marked  B bookmark  a note  v value  H history  : goto  W HTML  J JSON"
+            full_keys += "  / filter" + ("  Esc clear" if self.filter_text else "")
+        full_keys += "  m marked  B bookmark  a note  v value  H history  : goto  W HTML  J JSON"
         if self.exception is not None:
-            keys += "  c-e exception"
-        return [("", f" {keys}   S settings  ? help  q quit")]
+            full_keys += "  c-e exception"
+        full = f" {full_keys}   S settings  V views  ? guide  q quit"
+        if len(full) <= self._size().columns:
+            return [("", full)]
+        # Keep the context keys readable in an 80-column terminal. The full
+        # key reference lives in the `?` guide.
+        short = f" {VIEW_SHORT_KEYS[self.view]}  ? guide  S settings  q quit"
+        return [("", short)]
 
     def _overlay(self) -> bool:
-        return self.show_help or self.show_settings or self.show_history or self.show_value
+        return (self.show_help or self.show_views or self.show_settings
+                or self.show_history or self.show_value)
 
     def _focus_main(self, app) -> None:
         if self._overlay() or self.view == "summary":
@@ -1679,7 +1736,9 @@ class TraceViewer:
         if self.show_settings:
             return self._settings_pane()
         if self.show_help:
-            return self._help()
+            return self._help_pane()
+        if self.show_views:
+            return self._views_pane()
         if self.show_history:
             return self._history_pane()
         if self.show_value:
@@ -1938,7 +1997,7 @@ class TraceViewer:
         self.value_text = "\n".join(chunks)
         self.value_top = 0
         self.show_history = False
-        self.show_help = self.show_settings = False
+        self.show_help = self.show_settings = self.show_views = False
         self.show_value = True
 
     def _value_pane(self) -> StyleAndTextTuples:
@@ -2105,12 +2164,126 @@ class TraceViewer:
             return None if f.pseudo or f.location == "C" else f.name
         return None
 
-    def _help(self) -> StyleAndTextTuples:
-        out: StyleAndTextTuples = [("class:title", " Glossary\n\n")]
-        width = max(len(term) for term, _ in P.GLOSSARY) + 3
+    def _help_lines(self) -> list[StyleAndTextTuples]:
+        width = max(self._size().columns - 4, 40)
+        out: list[StyleAndTextTuples] = []
+
+        def raw(style: str, text: str, indent: str = "  ") -> None:
+            for part in _wrap(text, max(width - len(indent), 20)) or [""]:
+                out.append([(style, indent + part + "\n")])
+
+        def heading(text: str) -> None:
+            if out:
+                out.append([("", "\n")])
+            out.append([("class:title", f" {text}\n")])
+
+        def numbered(number: int, text: str) -> None:
+            raw("", f"{number}. {text}")
+
+        heading("Guide: understanding a trace")
+        raw("class:dim",
+            "A trace is the story of one command: what ran, in what order, "
+            "what it called, and how long each part took. You do not need to "
+            "read every view; start with the question you have.")
+        heading("The loop, from the prompt")
+        numbered(1, "F8 cycles tracing: off -> next command -> every command. "
+                    "The status bar shows TRACE, SAMPLE or both, plus -NEXT while armed.")
+        numbered(2, "Run the code. The recorder captures the command (or the target of "
+                    "ptlens run). F7 opens the last trace.")
+        numbered(3, "Read the Summary, then follow the view for the question you have "
+                    "(the list below). Press ? again or Esc to close this guide.")
+        heading("Choose a view by the question")
+        key_for = {name: key for key, name in VIEW_KEYS.items()}
+        for name in VIEWS:
+            raw("", f"{key_for[name]:<2} {VIEW_TITLES.get(name, name.capitalize()):<10} "
+                    f"{VIEW_SUMMARIES[name]}")
+        heading("Flow at a glance")
+        raw("", "A sequence diagram, not a timeline: vertical order is event order; "
+                "horizontal position is only lifeline order. Solid arrows are calls/resumes, "
+                "dashed arrows are returns/yields; the ▶ points at the receiver.")
+        raw("", "Lifelines are objects, coroutines, tasks or the command. A turn separator "
+                "means a driver (your kernel or asyncio's loop) started or resumed a task. "
+                "┃ marks frames on the call stack; • is work inside one lifeline; ◆ is an "
+                "attribute change.")
+        raw("", "Hidden by default: library stubs (u) and trivial returns/echoes (r). "
+                "Line rows are shown when they change an attribute; s shows all lines. "
+                "C calls are shown when recorded and c toggles them. The status line above "
+                "the rows always says how many rows are shown and what is hidden.")
+        raw("", "Flow keys: j/k row; h/l or [ ] lifeline; f keep only rows touching the "
+                "selected lifeline; e one lifeline per task vs per coroutine; n/N next/"
+                "previous attribute change; C changes only; Enter opens the step. "
+                "▸ marks the selected row.")
+        heading("Reading the numbers")
+        raw("", "Total time includes calls it made and time spent waiting. Self time is "
+                "only that function's own code and untraced library calls.")
+        raw("", "The percentage on a row is that call's share of the whole trace. "
+                "Highlighted gaps are time between recorded steps (over 5% of the run).")
+        raw("", "Times are measured with tracing on, which slows Python. Compare calls "
+                "inside one trace; do not compare them with an untraced run.")
+        raw("", "If a name is unfamiliar, this guide ends with a glossary. The value "
+                "pager (v) shows the full recorded value of a selected step.")
+        heading("Keys")
+        raw("", "Switch views: Tab / Shift-Tab, number keys 1-9 and 0, ! OS, @ C stacks, "
+                "or V for a menu with descriptions.")
+        raw("", "Move: j/k, g/G for top/bottom, Ctrl-D/U for half pages. Enter opens "
+                "the selected step, line or call in the most useful place.")
+        raw("", "Narrow: / filter, Esc clears it; . and , cycle event kinds; x suppresses "
+                "a call now and for the next recording; i focuses a library module.")
+        raw("", "Annotate and share: m shows marked steps; B bookmarks; a attaches a note; "
+                ": jumps to a step/time/percent; H opens history; W writes HTML; J writes JSON.")
+        raw("", "Cross-links: Ctrl-E opens the exception chain when this trace has one; "
+                "S changes what the next recording collects; q closes the viewer.")
+        heading("A good first pass")
+        raw("", "- Summary: what happened, and where the time went.")
+        raw("", "- 3 Steps: replay the exact order; select a step to see source, locals "
+                "and stack.")
+        raw("", "- 2 Tree: structure; 7 Profile: hotspots; 4 Flow: control between objects "
+                "and tasks.")
+        raw("", "- If you need more detail in the next run, press S and enable lines, "
+                "C calls, bytecode, memory, OS audit or C stacks.")
+        heading("Tips for learning")
+        raw("", "Too much noise? Suppress a known call with x, or focus a library module "
+                "with i. Flow hides library stubs by default (u shows them).")
+        raw("", "A surprising hotspot is often a library call seen through a framework. "
+                "Profile separates self time from total time; the C calls row shows "
+                "builtins.")
+        raw("", "A long gap usually means a call was hidden, a library function was not "
+                "focused, or the code was waiting. Check Steps and Timeline.")
+        heading("Glossary")
         for term, meaning in P.GLOSSARY:
-            out.append(("class:name", f"  {term:<{width}}"))
-            out.append(("", f"{meaning}\n"))
+            raw("", f"{term}: {meaning}")
+        return out
+
+    def _help_pane(self) -> StyleAndTextTuples:
+        lines = self._help_lines()
+        height = self._body_height()
+        self.help_top = max(0, min(self.help_top, max(len(lines) - height, 0)))
+        out: StyleAndTextTuples = []
+        for line in lines[self.help_top : self.help_top + height]:
+            out.extend(line)
+        return out
+
+    def _views_pane(self) -> StyleAndTextTuples:
+        key_for = {name: key for key, name in VIEW_KEYS.items()}
+        width = max(self._size().columns - 2, 40)
+        height = max(self._body_height() - 3, 1)
+        self.views_cursor = max(0, min(self.views_cursor, len(VIEWS) - 1))
+        self.views_top = _ensure_visible(self.views_cursor, self.views_top, height)
+        out: StyleAndTextTuples = [
+            ("class:title", " Choose a view\n"),
+            ("class:dim", " Pick by the question you have; Enter opens it. Esc closes.\n\n"),
+        ]
+        for i in range(self.views_top, min(self.views_top + height, len(VIEWS))):
+            name = VIEWS[i]
+            key = key_for[name]
+            current = name == self.view
+            selected = i == self.views_cursor
+            marker = ">" if selected else ("*" if current else " ")
+            title = VIEW_TITLES.get(name, name.capitalize())
+            text = (f" {marker} {key:<2} {title:<10}  "
+                    f"{fit(VIEW_SUMMARIES[name], max(width - 20, 10))}")
+            style = "class:sel" if selected else ("class:name" if current else "")
+            out.append((style, text + "\n"))
         return out
 
     # ===================================================== summary helpers
@@ -2322,8 +2495,10 @@ class TraceViewer:
 
         lines.append([])
         lines.append([("class:dim",
-                       " Press 2 for the call tree, 3 to step, 6 for the timeline, "
-                       "8 source, 9 memory, 0 flame; ? explains the words.")])
+                       " Go deeper: 2 tree, 3 steps, 4 flow, 6 timeline, 7 profile, "
+                       "8 source, 9 memory, 0 flame, ! OS, @ C stacks.")])
+        lines.append([("class:dim",
+                       " Press ? for the guide to what each view answers; V opens a view menu.")])
         return lines
 
     def _fail_line(self, node_id: int) -> int | None:
@@ -3548,10 +3723,44 @@ class TraceViewer:
             out.append(("class:dim", fit(" " + "   ".join(more), label_w) if line_no == 0 else ""))
             out.append(("", "\n"))
         out.append(("class:dim", fit(
-            "   ◆ attribute changed   ── call/resume   ┄┄ return/yield   "
-            "┃ on the call stack   • inside one lifeline", width - 1).rstrip() + "\n"))
+            "   ▶ receiver   ── call/resume   ┄┄ return/yield   "
+            "┃ active frame   • inside one lifeline   ◆ change", width - 1).rstrip() + "\n"))
 
-        height = self._body_height() - self._flow_details_height() - 4
+        # Visibility status is generated at the top of the diagram so it is
+        # always visible, no matter which rows are scrolled to. This explains
+        # why step numbers can jump and keeps the command header quieter.
+        shown = len(self.flow_ids)
+        changes = sum(1 for e in self.trace.events if e.changed)
+        status = f" rows {shown}/{len(self.trace.events)}"
+        if changes:
+            status += f"  ◆ {plural(changes, 'change')}"
+        if self.flow_changes_only:
+            status += "  changes only (C)"
+        if self.flow_focus:
+            status += f"  focused on {lanes[self.flow_lane].label} (f)"
+        hidden = []
+        rows = self.flow_rows
+        if not self.flow_show_library and any(row.library for row in rows):
+            hidden.append("library stubs (u)")
+        if not self.flow_show_folded and any(row.folded for row in rows):
+            hidden.append("trivial returns (r)")
+        kinds = self.show.get("flow", {})
+        levels = set(self.trace.levels)
+        events = self.trace.events
+        if "C calls" in levels and not kinds.get("ccall", True) and any(
+                e.kind == "ccall" for e in events):
+            hidden.append("C calls (c)")
+        if "lines" in levels and not kinds.get("line", False) and any(
+                e.kind == "line" and not e.changed for e in events):
+            hidden.append("non-change lines (s)")
+        if "bytecode" in levels and not kinds.get("op", False) and any(
+                e.kind == "op" for e in events):
+            hidden.append("bytecode (b)")
+        if hidden:
+            status += "  hidden: " + ", ".join(hidden)
+        out.append(("class:dim", fit(status, width - 1).rstrip() + "\n"))
+
+        height = self._body_height() - self._flow_details_height() - 5
         self._flow_scroll(height)
         events = self.trace.events
         used = 0
@@ -3603,7 +3812,7 @@ class TraceViewer:
                     cells[x], styles[x] = "◆", "class:changed"
 
             frags: StyleAndTextTuples = [
-                ("class:dim", f" {i + 1:>5} "),
+                ("class:dim", f"{'▸' if r == self.flow_cursor else ' '}{i + 1:>5} "),
                 ("class:time", f"{self._at(e.t_ns):>9}  "),
             ]
             run_style, text = styles[0], cells[0]
@@ -3617,7 +3826,14 @@ class TraceViewer:
             indent = "  " * row.depth if row.internal else ""
             label = fit(" " + indent + row.label, label_w).rstrip()
             frags.append((kind_style, label))
-            frags.extend(self._change_note(i, max(width - margin - diagram_w - len(label) - 1, 0)))
+            change_room = width - margin - diagram_w - label_w - 1
+            if change_room >= 14:
+                frags.extend(self._change_note(i, change_room))
+            elif e.changed:
+                # Keep the row readable when there is no room for the full
+                # "object.attr = value". The selected row shows the detail in
+                # the message pane below.
+                frags.append(("class:changed", " ◆"))
             if r == self.flow_cursor:
                 frags = [(f"{st} class:sel", tx) for st, tx in frags]
             out.extend(frags)
@@ -3681,7 +3897,7 @@ class TraceViewer:
         lane = self.flow_lanes[self.flow_lane]
         width = max(self._size().columns - self._size().columns // 2 - 2, 20)
         out: StyleAndTextTuples = [("class:title", f" {lane.label}"),
-                                   ("class:dim", f"   at step {i + 1}   [ ] other lifeline\n")]
+                                   ("class:dim", f"   at step {i + 1}   h/l or [ ] other lifeline\n")]
         if lane.pid == LOOP_ID:
             out.append(("class:dim", "  asyncio's event loop (not traced). It starts and resumes tasks\n"
                                      "  that no traced code drives.\n"))
@@ -3715,8 +3931,13 @@ class TraceViewer:
             return out
         last = t.events[ids[k]]
         status = {"yield": "suspended (waiting)", "return": "finished", "unwind": "failed"}.get(last.kind, "running")
+        if last.kind == "yield":
+            waiting = self.names.rename(last.value)
+            if waiting and waiting != "None":
+                status = f"suspended, waiting on {waiting}"
         frame = t.nodes[last.node]
-        out.append(("class:dim", f"  {status}; in {frame.name}, locals as of step {ids[k] + 1}\n"))
+        out.append(("class:dim", f"  {fit(status, width - 2).rstrip()}; in {frame.name}, "
+                                  f"locals as of step {ids[k] + 1}\n"))
         name_w = min(max([len(nm) for nm, _ in last.locals] + [4]), 16)
         for nm, value in last.locals[: max(self._flow_details_height() - 3, 3)]:
             out.append(("class:label", f"   {fit(nm, name_w)} "))
@@ -3934,6 +4155,8 @@ class TraceViewer:
         filterable = Condition(lambda: self.view in FILTERABLE and not self._overlay())
         in_history = Condition(lambda: self.show_history)
         in_value = Condition(lambda: self.show_value)
+        in_help = Condition(lambda: self.show_help)
+        in_views = Condition(lambda: self.show_views)
 
         @common.add("j", filter=in_history)
         @common.add("down", filter=in_history)
@@ -3974,10 +4197,67 @@ class TraceViewer:
         def _(event):
             self._copy_value(event)
 
+        @common.add("j", filter=in_help)
+        @common.add("down", filter=in_help)
+        @common.add(Keys.ScrollDown, filter=in_help)
+        def _(event):
+            self.help_top += event.arg
+
+        @common.add("k", filter=in_help)
+        @common.add("up", filter=in_help)
+        @common.add(Keys.ScrollUp, filter=in_help)
+        def _(event):
+            self.help_top = max(self.help_top - event.arg, 0)
+
+        @common.add("c-d", filter=in_help)
+        @common.add("pagedown", filter=in_help)
+        def _(event):
+            self.help_top += max(self._body_height() // 2, 1)
+
+        @common.add("c-u", filter=in_help)
+        @common.add("pageup", filter=in_help)
+        def _(event):
+            self.help_top = max(self.help_top - max(self._body_height() // 2, 1), 0)
+
+        @common.add("g", filter=in_help)
+        def _(event):
+            self.help_top = 0
+
+        @common.add("G", filter=in_help)
+        def _(event):
+            self.help_top = 10**9
+
+        @common.add("j", filter=in_views)
+        @common.add("down", filter=in_views)
+        @common.add(Keys.ScrollDown, filter=in_views)
+        def _(event):
+            self.views_cursor = min(self.views_cursor + event.arg, len(VIEWS) - 1)
+
+        @common.add("k", filter=in_views)
+        @common.add("up", filter=in_views)
+        @common.add(Keys.ScrollUp, filter=in_views)
+        def _(event):
+            self.views_cursor = max(self.views_cursor - event.arg, 0)
+
+        @common.add("g", filter=in_views)
+        def _(event):
+            self.views_cursor = 0
+
+        @common.add("G", filter=in_views)
+        def _(event):
+            self.views_cursor = len(VIEWS) - 1
+
+        @common.add("enter", filter=in_views)
+        def _(event):
+            name = VIEWS[self.views_cursor]
+            self.show_views = False
+            self._activate_view(name)
+            self._focus_main(event.app)
+
         @common.add("H", filter=~helping)
         def _(event):
             self.show_history = not self.show_history
-            self.show_help = self.show_settings = self.show_value = False
+            self.show_help = self.show_settings = self.show_value = self.show_views = False
             if self.show_history:
                 if self.history:
                     self.history_cursor = max(
@@ -3989,7 +4269,7 @@ class TraceViewer:
         @common.add("H", filter=helping & ~in_history)
         def _(event):
             self.show_history = True
-            self.show_help = self.show_settings = self.show_value = False
+            self.show_help = self.show_settings = self.show_value = self.show_views = False
             self.history_cursor = max(
                 min(self.history_index if self.history_index is not None else len(self.history) - 1,
                     len(self.history) - 1), 0)
@@ -4011,18 +4291,30 @@ class TraceViewer:
 
         @common.add("?")
         def _(event):
-            self.show_settings = self.show_history = self.show_value = False
+            self.show_settings = self.show_history = self.show_value = self.show_views = False
             self.show_help = not self.show_help
+            if self.show_help:
+                self.help_top = 0
+            self._focus_main(event.app)
+
+        @common.add("V")
+        def _(event):
+            self.show_help = self.show_settings = self.show_history = self.show_value = False
+            self.show_views = not self.show_views
+            if self.show_views:
+                self.views_cursor = VIEWS.index(self.view)
+                self.views_top = 0
+            self._focus_main(event.app)
 
         @common.add("q", filter=helping)
         @common.add("escape", eager=True, filter=helping)
         def _(event):
-            self.show_help = self.show_settings = self.show_history = self.show_value = False
+            self.show_help = self.show_settings = self.show_history = self.show_value = self.show_views = False
             self._focus_main(event.app)
 
         @common.add("S")
         def _(event):
-            self.show_help = self.show_history = self.show_value = False
+            self.show_help = self.show_history = self.show_value = self.show_views = False
             self.show_settings = not self.show_settings
             self.settings_cursor = 0
             self._focus_main(event.app)
@@ -4340,19 +4632,19 @@ class TraceViewer:
 
         @common.add("tab")
         def _(event):
-            self.show_help = self.show_settings = self.show_history = self.show_value = False
+            self.show_help = self.show_settings = self.show_history = self.show_value = self.show_views = False
             self._activate_view(VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)])
 
         @common.add("s-tab")
         def _(event):
-            self.show_help = self.show_settings = self.show_history = self.show_value = False
+            self.show_help = self.show_settings = self.show_history = self.show_value = self.show_views = False
             self._activate_view(VIEWS[(VIEWS.index(self.view) - 1) % len(VIEWS)])
 
         for number, name in VIEW_KEYS.items():
 
             @common.add(number)
             def _(event, name: str = name) -> None:
-                self.show_help = self.show_settings = self.show_history = self.show_value = False
+                self.show_help = self.show_settings = self.show_history = self.show_value = self.show_views = False
                 self._activate_view(name)
 
         def clamp(value: int, size: int) -> int:
