@@ -1,9 +1,10 @@
 """Live runtime inspector for the ptpython REPL (F5).
 
-The inspector is a small, always-visible-at-the-bottom window.  It samples the
-current process on demand while the prompt is idle: Python stacks by thread,
-a GC-tracked heap summary, open sockets, asyncio tasks/coroutines and open
-files.  A daemon thread refreshes the snapshot while the window is visible.
+The inspector is a floating, tabbed window inside the prompt (F5): Stack,
+Heap, Sockets, Coroutines and Files.  It samples the current process:
+Python stacks by thread (full frames), GC-tracked object counts by type,
+open sockets, asyncio tasks/coroutines and open files.  A daemon thread
+refreshes the snapshot while the window is visible.
 
 It is a live *overview*, not a historical trace and not a pausing debugger.
 While the main thread is executing a blocking command the prompt's UI cannot
@@ -99,16 +100,16 @@ def _keep_frame(filename: str) -> bool:
     return not _is_ui_path(filename)
 
 
-def _stack_frames(frame) -> tuple[list[str], bool]:
-    """A compact stack: user frames plus the immediate library call.
+def _scan_stack(frame) -> tuple[tuple[str, ...], tuple[tuple[bool, str], ...], bool]:
+    """Scan a frame chain once.
 
-    Returns ``(labels, has_user_frame)``. Library-only stacks are not shown
-    for the prompt's own asyncio worker threads; the caller decides what to
-    do with an idle/live library stack.
+    Returns ``(compact, frames, has_user_frame)``. The compact form is used by
+    the lightweight summary API; ``frames`` keeps every interesting frame and
+    a user/library marker for the detailed live window.
     """
     entries: list[tuple[str, bool]] = []
     current = frame
-    while current is not None and len(entries) < 32:
+    while current is not None and len(entries) < 200:
         filename = current.f_code.co_filename
         if _keep_frame(filename):
             entries.append((_frame_label(current), _is_user_frame(filename)))
@@ -118,12 +119,15 @@ def _stack_frames(frame) -> tuple[list[str], bool]:
         labels: list[str] = []
         # At the top of the stack the immediate library call is useful
         # ("awaiting socket.recv"); library frames between user frames are
-        # hidden to keep the live pane compact.
+        # hidden to keep the compact stack short.
         if entries and not entries[0][1]:
             labels.append(entries[0][0])
         labels.extend(label for label, user in entries if user)
-        return labels[:8], True
-    return [label for label, _ in entries[:8]], False
+        compact = tuple(labels[:8])
+    else:
+        compact = tuple(label for label, _ in entries[:8])
+    frames = tuple((user, label) for label, user in entries)
+    return compact, frames, has_user
 
 
 def _frame_label(frame) -> str:
@@ -275,6 +279,23 @@ def _coroutine_line(coro) -> str | None:
 
 
 @dataclass(slots=True)
+class LiveThread:
+    name: str
+    is_main: bool
+    daemon: bool
+    has_user: bool
+    compact: tuple[str, ...]
+    frames: tuple[tuple[bool, str], ...]
+
+
+@dataclass(slots=True)
+class LiveHeapType:
+    name: str
+    qualified: str
+    count: int
+
+
+@dataclass(slots=True)
 class LiveSnapshot:
     when: float
     threads: tuple[str, ...]
@@ -284,6 +305,8 @@ class LiveSnapshot:
     coroutines: tuple[str, ...]
     files: tuple[str, ...]
     error: str = ""
+    thread_info: tuple[LiveThread, ...] = ()
+    heap_types: tuple[LiveHeapType, ...] = ()
 
 
 def _internal_socket_ids(repl) -> set[int]:
@@ -317,6 +340,7 @@ def collect_snapshot(exclude_thread_ids=(), exclude_socket_ids=()) -> LiveSnapsh
     frames = sys._current_frames()
     main_id = threading.main_thread().ident
     thread_lines: list[tuple[bool, str]] = []
+    thread_info: list[LiveThread] = []
     for ident, frame in frames.items():
         if ident in excluded:
             continue
@@ -324,25 +348,31 @@ def collect_snapshot(exclude_thread_ids=(), exclude_socket_ids=()) -> LiveSnapsh
         name = (thread.name if thread is not None and thread.name else f"thread-{ident}")
         if name == _MONITOR_NAME or name.startswith(_MONITOR_NAME + "-"):
             continue
-        chain, has_user = _stack_frames(frame)
+        compact, detailed_frames, has_user = _scan_stack(frame)
+        thread_info.append(LiveThread(
+            name=name, is_main=ident == main_id,
+            daemon=bool(thread.daemon) if thread is not None else False,
+            has_user=has_user, compact=compact, frames=detailed_frames,
+        ))
         if has_user:
-            text = f"{name}: " + _STACK_JOIN.join(chain)
+            text = f"{name}: " + _STACK_JOIN.join(compact)
         elif ident == main_id:
             # The prompt's main thread is usually parked inside the event
-            # loop. Showing asyncio's poll frames there is noise; call it
-            # what it is. The same thread shows real frames while user code
-            # is running.
+            # loop. Showing asyncio's poll frames there is noise in the
+            # compact summary; call it what it is.
             text = f"{name}: idle at prompt"
         else:
-            # Library-only worker threads (for example the prompt's own
-            # asyncio executor) are internal plumbing, not the user's work.
+            # The compact summary keeps internal library-only workers out;
+            # the detailed live window still shows every thread.
             continue
         thread_lines.append((ident == main_id, text))
     thread_lines.sort(key=lambda item: (not item[0], item[1]))
+    thread_info.sort(key=lambda item: (not item.is_main, not item.has_user, item.name))
     threads = tuple(text for _, text in thread_lines)
 
     # -- heap summary (one GC pass also feeds socket/coroutine/file discovery)
     counts = Counter(type(obj).__name__ for obj in objects)
+    type_counts = Counter(type(obj) for obj in objects)
     top = ", ".join(f"{name} {count:,}" for name, count in counts.most_common(5))
     heap = f"{len(objects):,} GC objects"
     try:
@@ -359,6 +389,18 @@ def collect_snapshot(exclude_thread_ids=(), exclude_socket_ids=()) -> LiveSnapsh
         pass
     if top:
         heap += " · top: " + top
+    heap_types = tuple(
+        LiveHeapType(
+            name=type_.__name__,
+            qualified=(
+                type_.__qualname__
+                if getattr(type_, "__module__", "") in ("builtins", "__main__")
+                else f"{type_.__module__}.{type_.__qualname__}"
+            ),
+            count=count,
+        )
+        for type_, count in type_counts.most_common()
+    )
 
     # -- sockets
     socket_entries: list[tuple[int, str]] = []
@@ -427,24 +469,40 @@ def collect_snapshot(exclude_thread_ids=(), exclude_socket_ids=()) -> LiveSnapsh
     return LiveSnapshot(
         when=when, threads=threads, heap=heap, sockets=sockets,
         tasks=tuple(tasks), coroutines=tuple(coroutines), files=tuple(file_entries),
-        error="; ".join(errors),
+        error="; ".join(errors), thread_info=tuple(thread_info),
+        heap_types=heap_types,
     )
 
 
 class LiveInspector:
-    """Persistent bottom pane in the ptpython layout, refreshed while visible."""
+    """Floating, scrollable live runtime window inside the ptpython REPL."""
+
+    TABS = ("stack", "heap", "sockets", "coroutines", "files")
+    TAB_TITLES = {
+        "stack": "Stack",
+        "heap": "Heap",
+        "sockets": "Sockets",
+        "coroutines": "Coroutines",
+        "files": "Files",
+    }
 
     def __init__(self, repl, interval: float = 1.0) -> None:
         self._repl = repl
         self.interval = max(float(interval), 0.1)
         self.visible = False
+        self.paused = False
+        self.tab = "stack"
+        self.scroll = 0
         self._snapshot: LiveSnapshot | None = None
         self._snapshot_lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._window = None
-        self._container = None
+        self._float = None
+        self._float_container = None
+        self._control = None
+        self._key_bindings = None
 
     # -- data -----------------------------------------------------------------
 
@@ -464,7 +522,7 @@ class LiveInspector:
 
     def _monitor_loop(self) -> None:
         while not self._stop.wait(self.interval):
-            if not self.visible:
+            if not self.visible or self.paused:
                 continue
             try:
                 self.refresh()
@@ -475,6 +533,7 @@ class LiveInspector:
     def _start_monitor(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
+        self._stop.clear()
         self._thread = threading.Thread(
             target=self._monitor_loop, name=_MONITOR_NAME, daemon=True,
         )
@@ -486,140 +545,347 @@ class LiveInspector:
         except Exception:
             pass
 
+    def _focus_window(self) -> None:
+        if self._window is None:
+            return
+        try:
+            self._repl.app.layout.focus(self._window)
+        except Exception:
+            pass
+
+    def _focus_prompt(self) -> None:
+        try:
+            self._repl.app.layout.focus(self._repl.default_buffer)
+        except Exception:
+            pass
+
+    def show(self) -> None:
+        self.visible = True
+        self.paused = False
+        self._start_monitor()
+        try:
+            self.refresh()
+        except Exception:
+            pass
+        self._focus_window()
+        self._invalidate()
+
+    def hide(self) -> None:
+        if not self.visible:
+            return
+        self.visible = False
+        self._focus_prompt()
+        self._invalidate()
+
     def toggle(self) -> bool:
-        self.visible = not self.visible
         if self.visible:
-            self._start_monitor()
+            self.hide()
+        else:
+            self.show()
+        return self.visible
+
+    # -- view state -----------------------------------------------------------
+
+    def _window_width(self) -> int:
+        try:
+            cols = self._repl.app.output.get_size().columns
+        except Exception:
+            cols = 100
+        return max(24, cols - 4)
+
+    def _window_height(self) -> int:
+        try:
+            rows = self._repl.app.output.get_size().rows
+        except Exception:
+            rows = 30
+        # Keep some of the REPL visible around the floating window.
+        return max(9, min(30, rows - 4))
+
+    def _body_height(self) -> int:
+        return max(1, self._window_height() - 5)
+
+    def _set_tab(self, tab: str) -> None:
+        if tab in self.TABS:
+            self.tab = tab
+            self.scroll = 0
+            self._invalidate()
+
+    def _cycle_tab(self, direction: int) -> None:
+        index = self.TABS.index(self.tab)
+        self._set_tab(self.TABS[(index + direction) % len(self.TABS)])
+
+    def _toggle_pause(self) -> None:
+        self.paused = not self.paused
+        if not self.paused:
             try:
                 self.refresh()
             except Exception:
                 pass
         self._invalidate()
-        return self.visible
 
     # -- presentation ---------------------------------------------------------
 
-    def panel_height(self) -> int:
-        try:
-            rows = self._repl.app.output.get_size().rows
-        except Exception:
-            rows = 30
-        return max(6, min(12, rows // 4))
-
-    def _title(self, snapshot: LiveSnapshot | None, width: int) -> str:
-        current = time.strftime("%H:%M:%S", time.localtime(snapshot.when if snapshot else time.time()))
-        title = f" Live [F5 hide]  {current}"
-        if snapshot is not None:
-            parts = []
-            if snapshot.threads:
-                parts.append(_plural(len(snapshot.threads), "thread"))
-            if snapshot.tasks:
-                parts.append(_plural(len(snapshot.tasks), "task"))
-            if snapshot.coroutines:
-                parts.append(_plural(len(snapshot.coroutines), "coroutine"))
-            if snapshot.sockets:
-                parts.append(_plural(len(snapshot.sockets), "socket"))
-            if snapshot.files:
-                parts.append(_plural(len(snapshot.files), "file"))
-            if parts:
-                title += "  ·  " + "  ·  ".join(parts)
-            if snapshot.error:
-                title += f"  ·  error: {snapshot.error}"
-        return _shorten(title, width)
-
     @staticmethod
-    def _section_lines(sections, height: int):
-        """Choose entries per section so every core section stays visible."""
-        limit = {name: 1 for name, entries in sections}
-        remaining = max(height - 2 - len(sections), 0)
-        # Do not let Heap consume extra slots; it is always one line.
-        order = [name for name, _ in sections if name != "Heap"]
-        while remaining > 0:
-            changed = False
-            for name in order:
-                entries = dict(sections)[name]
-                if limit[name] < len(entries) and remaining > 0:
-                    limit[name] += 1
-                    remaining -= 1
-                    changed = True
-            if not changed:
-                break
-        return limit
+    def _pad(text: str, width: int) -> str:
+        if width <= 0:
+            return ""
+        text = _shorten(text, width)
+        return text + " " * (width - len(text))
+
+    def _bordered(self, text: str, width: int) -> str:
+        inner = max(width - 2, 0)
+        return "│" + self._pad(text, inner) + "│"
+
+    def _title(self, snapshot: LiveSnapshot | None) -> str:
+        current = time.strftime("%H:%M:%S", time.localtime(snapshot.when if snapshot else time.time()))
+        state = "PAUSED" if self.paused else f"updates every {self.interval:g}s"
+        return f" Live runtime  {current}  ·  {state}  ·  F5 hide"
+
+    def _tab_bar(self, snapshot: LiveSnapshot | None) -> str:
+        if snapshot is None:
+            counts = {tab: 0 for tab in self.TABS}
+        else:
+            counts = {
+                "stack": len(snapshot.thread_info) or len(snapshot.threads),
+                "heap": len(snapshot.heap_types),
+                "sockets": len(snapshot.sockets),
+                "coroutines": len(snapshot.tasks) + len(snapshot.coroutines),
+                "files": len(snapshot.files),
+            }
+        parts = []
+        for index, tab in enumerate(self.TABS, 1):
+            label = f"{index} {self.TAB_TITLES[tab]} {counts[tab]}"
+            if tab == self.tab:
+                label = f"[{label}]"
+            parts.append(label)
+        return "  ".join(parts)
+
+    def _stack_lines(self, snapshot: LiveSnapshot):
+        lines: list[tuple[str, str]] = [
+            ("fg:ansibrightblack", " * user frame; unmarked frames are library/bootstrap"),
+        ]
+        if not snapshot.thread_info:
+            lines.append(("", "No live threads."))
+            return lines
+        for thread in snapshot.thread_info:
+            state = ("user frames" if thread.has_user
+                     else ("idle at prompt" if thread.is_main else "library-only"))
+            flags = [state]
+            if thread.is_main:
+                flags.append("main")
+            if thread.daemon:
+                flags.append("daemon")
+            lines.append(("bold", f" {thread.name}  [{', '.join(flags)}]"))
+            if not thread.frames:
+                lines.append(("fg:ansibrightblack", "    (no Python frames)"))
+                continue
+            for is_user, label in thread.frames:
+                marker = "* " if is_user else "  "
+                style = "fg:ansigreen" if is_user else "fg:ansibrightblack"
+                lines.append((style, f"    {marker}{label}"))
+        return lines
+
+    def _heap_lines(self, snapshot: LiveSnapshot):
+        lines: list[tuple[str, str]] = [("fg:ansibrightblack", snapshot.heap)]
+        if not snapshot.heap_types:
+            lines.append(("", "No GC-tracked objects."))
+            return lines
+        lines.append(("", ""))
+        for item in snapshot.heap_types:
+            lines.append(("", f"{item.count:>8,}  {item.qualified}"))
+        return lines
+
+    def _socket_lines(self, snapshot: LiveSnapshot):
+        if not snapshot.sockets:
+            return [("", "No open Python socket objects.")]
+        lines: list[tuple[str, str]] = [
+            ("fg:ansibrightblack", _plural(len(snapshot.sockets), "open socket")),
+        ]
+        lines.extend(("", "  " + line) for line in snapshot.sockets)
+        return lines
+
+    def _coroutine_lines(self, snapshot: LiveSnapshot):
+        lines: list[tuple[str, str]] = []
+        if snapshot.tasks:
+            lines.append(("bold", f" Tasks ({len(snapshot.tasks)})"))
+            lines.extend(("", "   " + line) for line in snapshot.tasks)
+        if snapshot.coroutines:
+            lines.append(("bold", f" Standalone coroutines ({len(snapshot.coroutines)})"))
+            lines.extend(("", "   " + line) for line in snapshot.coroutines)
+        if not lines:
+            lines.append(("", "No pending asyncio tasks or standalone coroutines."))
+        return lines
+
+    def _file_lines(self, snapshot: LiveSnapshot):
+        if not snapshot.files:
+            return [("", "No open user files.")]
+        lines: list[tuple[str, str]] = [
+            ("fg:ansibrightblack", _plural(len(snapshot.files), "open file")),
+        ]
+        lines.extend(("", "  " + path) for path in snapshot.files)
+        return lines
+
+    def _body_lines(self, snapshot: LiveSnapshot | None):
+        if snapshot is None:
+            return [("", "Collecting live runtime…")]
+        if self.tab == "heap":
+            lines = self._heap_lines(snapshot)
+        elif self.tab == "sockets":
+            lines = self._socket_lines(snapshot)
+        elif self.tab == "coroutines":
+            lines = self._coroutine_lines(snapshot)
+        elif self.tab == "files":
+            lines = self._file_lines(snapshot)
+        else:
+            lines = self._stack_lines(snapshot)
+        if snapshot.error:
+            lines.append(("fg:ansired", "Collection error: " + snapshot.error))
+        return lines or [("", "No data.")]
 
     def _render_lines(self, width: int, height: int):
-        width = max(width, 20)
-        height = max(height, 4)
+        width = max(width, 12)
+        height = max(height, 6)
         snapshot = self.snapshot
-        lines: list[list[tuple[str, str]]] = [
-            [("fg:ansibrightblack", _BORDER * width)],
-            [("bold fg:ansigreen", self._title(snapshot, width))],
+        inner = width - 2
+        top = "┌" + _BORDER * inner + "┐"
+        bottom = "└" + _BORDER * inner + "┘"
+        title = self._title(snapshot)
+        tabs = self._tab_bar(snapshot)
+        footer = " 1-5 tabs  j/k scroll  PgUp/PgDn  r refresh  space pause  q/Esc close"
+        body_h = max(height - 5, 0)
+        all_lines = self._body_lines(snapshot)
+        max_scroll = max(0, len(all_lines) - body_h)
+        self.scroll = min(max(self.scroll, 0), max_scroll)
+        body = all_lines[self.scroll:self.scroll + body_h]
+        lines: list[tuple[str, str]] = [
+            ("fg:ansibrightblack", top),
+            ("bold fg:ansigreen", self._bordered(title, width)),
+            ("", self._bordered(tabs, width)),
         ]
-        if snapshot is None:
-            lines.append([("fg:ansibrightblack", " collecting…")])
-            return lines
-
-        sections = [
-            ("Stack", list(snapshot.threads) or ["(no threads)"]),
-            ("Heap", [snapshot.heap]),
-            ("Sockets", list(snapshot.sockets) or ["(none)"]),
-            ("Coroutines", (list(snapshot.tasks) + list(snapshot.coroutines)) or ["(none)"]),
-        ]
-        if snapshot.files and height >= 7:
-            sections.append(("Files", list(snapshot.files)))
-        if snapshot.error:
-            sections.append(("Error", [snapshot.error]))
-
-        limits = self._section_lines(sections, height)
-        label_w = 11
-        text_w = max(width - label_w - 1, 8)
-        for name, entries in sections:
-            take = limits.get(name, 0)
-            for index, entry in enumerate(entries[:take]):
-                if len(lines) >= height:
-                    break
-                label = f"{name:<{label_w}}" if index == 0 else " " * label_w
-                lines.append([
-                    ("bold fg:ansiyellow" if index == 0 else "", label + " "),
-                    ("", _shorten(entry, text_w)),
-                ])
-        while len(lines) < height:
-            lines.append([("", "")])
+        for style, text in body:
+            lines.append((style, self._bordered(text, width)))
+        while len(lines) < height - 2:
+            lines.append(("", self._bordered("", width)))
+        lines.append(("fg:ansibrightblack", self._bordered(footer, width)))
+        lines.append(("fg:ansibrightblack", bottom))
         return lines[:height]
 
     def render_text(self):
-        try:
-            width = self._repl.app.output.get_size().columns
-        except Exception:
-            width = 80
+        width = self._window_width()
+        height = self._window_height()
         out = []
-        for line in self._render_lines(width, self.panel_height()):
-            out.extend(line)
-            out.append(("", "\n"))
+        for style, text in self._render_lines(width, height):
+            out.append((style, text + "\n"))
         return out
 
-    # -- layout ---------------------------------------------------------------
+    # -- keys and layout ------------------------------------------------------
+
+    def _make_key_bindings(self):
+        from prompt_toolkit.key_binding import KeyBindings
+
+        kb = KeyBindings()
+
+        def scroll(amount: int):
+            def handler(event):
+                self.scroll = max(0, self.scroll + amount)
+                self._invalidate()
+            return handler
+
+        @kb.add("j")
+        @kb.add("down")
+        def _(event):
+            scroll(1)(event)
+
+        @kb.add("k")
+        @kb.add("up")
+        def _(event):
+            scroll(-1)(event)
+
+        @kb.add("pagedown")
+        def _(event):
+            scroll(max(1, self._body_height() - 1))(event)
+
+        @kb.add("pageup")
+        def _(event):
+            scroll(-max(1, self._body_height() - 1))(event)
+
+        @kb.add("g")
+        def _(event):
+            self.scroll = 0
+            self._invalidate()
+
+        @kb.add("G")
+        def _(event):
+            self.scroll = 10 ** 9
+            self._invalidate()
+
+        @kb.add("r")
+        def _(event):
+            try:
+                self.refresh()
+            except Exception:
+                pass
+            self._invalidate()
+
+        @kb.add("space")
+        def _(event):
+            self._toggle_pause()
+
+        @kb.add("q")
+        @kb.add("escape")
+        def _(event):
+            self.hide()
+
+        for index, tab in enumerate(self.TABS, 1):
+            @kb.add(str(index))
+            def _(event, tab=tab):
+                self._set_tab(tab)
+
+        @kb.add("tab")
+        def _(event):
+            self._cycle_tab(1)
+
+        @kb.add("s-tab")
+        def _(event):
+            self._cycle_tab(-1)
+
+        return kb
 
     def install(self) -> bool:
         from prompt_toolkit.filters import Condition
-        from prompt_toolkit.layout.containers import ConditionalContainer, Window
+        from prompt_toolkit.layout.containers import (
+            ConditionalContainer, Float, FloatContainer, Window,
+        )
         from prompt_toolkit.layout.controls import FormattedTextControl
         from prompt_toolkit.layout.dimension import Dimension
 
+        if self._float is not None:
+            return True
+        self._key_bindings = self._make_key_bindings()
+        self._control = FormattedTextControl(
+            self.render_text, focusable=True, show_cursor=False,
+            key_bindings=self._key_bindings,
+        )
         self._window = Window(
-            FormattedTextControl(self.render_text, focusable=False, show_cursor=False),
-            height=lambda: Dimension.exact(self.panel_height()),
+            self._control,
+            width=lambda: Dimension.exact(self._window_width()),
+            height=lambda: Dimension.exact(self._window_height()),
             wrap_lines=False,
         )
-        self._container = ConditionalContainer(
-            self._window, filter=Condition(lambda: self.visible),
+        self._float = Float(
+            ConditionalContainer(self._window, filter=Condition(lambda: self.visible)),
+            top=1,
+            left=1,
+            width=lambda: self._window_width(),
+            height=lambda: self._window_height(),
+            z_index=20,
         )
-        try:
-            root = self._repl.ptpython_layout.root_container
-            children = root.children
-            children.insert(len(children) - 1, self._container)
-            return True
-        except Exception:
+        containers = [c for c in self._repl.app.layout.walk() if isinstance(c, FloatContainer)]
+        if not containers:
             return False
+        containers[0].floats.append(self._float)
+        self._float_container = containers[0]
+        return True
 
     def close(self) -> None:
         self._stop.set()
@@ -627,4 +893,6 @@ class LiveInspector:
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=0.2)
         self._thread = None
+        if self.visible:
+            self._focus_prompt()
         self.visible = False

@@ -64,6 +64,8 @@ def test_collect_snapshot_reports_threads_heap_sockets_and_coroutines():
         assert any("127.0.0.1" in line for line in snapshot.sockets)
         assert any("coro" in line for line in snapshot.coroutines)
         assert "GC objects" in snapshot.heap
+        assert snapshot.thread_info
+        assert snapshot.heap_types
         assert snapshot.error == ""
     finally:
         stop.set()
@@ -137,20 +139,27 @@ def test_collect_snapshot_reports_a_pending_asyncio_task():
         loop.close()
 
 
-def test_snapshot_window_renders_all_core_sections():
+def test_live_window_renders_tabs_and_can_switch_them():
     live = load("trace_live")
     repl = _FakeRepl()
     inspector = live.LiveInspector(repl)
-    inspector.visible = True
     inspector.refresh()
     text = "".join(fragment for _, fragment in inspector.render_text())
-    assert "Live [F5 hide]" in text
-    for section in ("Stack", "Heap", "Sockets", "Coroutines"):
+    assert "Live runtime" in text
+    for section in ("Stack", "Heap", "Sockets", "Coroutines", "Files"):
         assert section in text
-    assert len(inspector._render_lines(100, inspector.panel_height())) == inspector.panel_height()
+    assert len(inspector._render_lines(100, 20)) == 20
+
+    inspector._set_tab("heap")
+    text = "".join(fragment for _, fragment in inspector.render_text())
+    assert "GC objects" in text
+    assert "Heap" in text
+    inspector._set_tab("stack")
+    text = "".join(fragment for _, fragment in inspector.render_text())
+    assert "* user frame" in text
 
 
-def test_live_pane_is_inserted_and_f5_toggles_it(monkeypatch):
+def test_live_window_is_inserted_and_f5_toggles_it(monkeypatch):
     monkeypatch.setenv("PTPYTHON_LENS_HISTORY_DIR", "0")
     namespace: dict = {}
     with create_pipe_input() as inp:
@@ -159,11 +168,14 @@ def test_live_pane_is_inserted_and_f5_toggles_it(monkeypatch):
             get_globals=lambda: namespace, get_locals=lambda: namespace,
             color_depth=ColorDepth.DEPTH_24_BIT,
         )
-        before = len(repl.ptpython_layout.root_container.children)
+        from prompt_toolkit.layout.containers import FloatContainer
+
+        containers = [c for c in repl.app.layout.walk() if isinstance(c, FloatContainer)]
+        before = len(containers[0].floats)
         run_config(repl, CONFIG)
         inspector = getattr(repl, "_lens_live", None)
         assert inspector is not None
-        assert len(repl.ptpython_layout.root_container.children) == before + 1
+        assert len(containers[0].floats) == before + 1
         assert inspector.visible is False
         bindings = [b for b in repl.extra_key_bindings.bindings if "f5" in str(b.keys)]
         assert bindings
@@ -175,7 +187,7 @@ def test_live_pane_is_inserted_and_f5_toggles_it(monkeypatch):
             assert inspector.visible is True
             assert inspector.snapshot is not None
             text = "".join(fragment for _, fragment in inspector.render_text())
-            assert "Live [F5 hide]" in text
+            assert "Live runtime" in text
             assert "Stack" in text
             assert "Sockets" in text
             bindings[-1].handler(Event())

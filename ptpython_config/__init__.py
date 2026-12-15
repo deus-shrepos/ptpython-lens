@@ -6,11 +6,11 @@ The interesting entry points are:
     from ptpython_config.trace_recorder import TraceSettings, Tracer
 
 or, at a ptpython prompt installed by install.sh / install.ps1, the ``tracing``
-object and ``lens`` session the configuration exposes.  The CLI entry point is
-``ptlens``.
+object and ``lens`` session the configuration exposes, plus F5 for the
+floating live runtime window.  The CLI entry point is ``ptlens``.
 """
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "__version__", "TraceSession", "TraceSettings", "Tracer", "TraceViewer",

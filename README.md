@@ -4,7 +4,7 @@ A [ptpython](https://github.com/prompt-toolkit/ptpython) configuration that turn
 
 - **Helix editing mode**, next to ptpython's Vi and Emacs modes.
 - **An exception explorer (F9)** for the last error: the exception chain, each frame's source and its local variables.
-- **A live runtime pane (F5)** inside the REPL: user stacks, a heap summary, open sockets, asyncio tasks/coroutines and open files, refreshed while visible.
+- **A floating live runtime window (F5)** inside the REPL, with tabs for full stacks, heap types, open sockets, asyncio tasks/coroutines and open files, refreshed while open.
 - **A trace viewer (F7)** for recorded commands: summary, call tree, step replay, flow diagram, object history, task timeline with wait-for edges, profile, source heat map, memory, sampled flame graph, OS audit/syscalls and native C stacks.
 - **Trace history, save/load, HTML/Markdown export and before/after diffs.**
 - **Watchpoints, conditional tracepoints and stop conditions** for narrowing a recording to the interesting moment.
@@ -19,7 +19,7 @@ It was written for reading coroutine runtimes, such as a hand-written kernel wit
 ## Requirements
 
 - ptpython 3.x with prompt_toolkit 3.x. Tested with ptpython 3.0.32 and prompt_toolkit 3.0.53.
-- Python 3.12 or newer for event tracing (it uses `sys.monitoring`). Helix mode, the exception explorer and the F5 live pane work on older Pythons (the package supports 3.10+), but the F7/F8 and CLI tracing paths need 3.12+.
+- Python 3.12 or newer for event tracing (it uses `sys.monitoring`). Helix mode, the exception explorer and the F5 live window work on older Pythons (the package supports 3.10+), but the F7/F8 and CLI tracing paths need 3.12+.
 - Linux, macOS, WSL or native Windows. Both installers are included.
 - Pygments is optional: with it, source panes are syntax highlighted; without it they are plain text.
 - Native syscall capture additionally needs `strace` on Linux/WSL. On Ubuntu/WSL: `sudo apt install strace`. The audit layer works without any external tool.
@@ -91,19 +91,28 @@ There are no multiple cursors, and the `m`, `space`, `t` and `f` menus are not i
 
 ptpython compiles every command under the name `<stdin>`, so tracebacks cannot show the source of a function you defined in an earlier command. This config compiles each command as `<repl-N>` and registers its text with `linecache`. Tracebacks, `pdb.pm()`, the exception explorer and the trace viewer can then show those lines.
 
-## F5 live runtime pane
+## F5 floating live window
 
-**F5** toggles a persistent pane above the status bar. It is a live snapshot of the current interpreter process, not a trace:
+**F5** opens a floating, tabbed window inside the REPL. It is a live snapshot of the current interpreter process, not a trace.
 
-- **Stack** — one line per thread that is doing user work, showing the compact user call chain. If the thread is currently waiting in a library call, the immediate library frame is kept (for example `socket.py recv`) and the rest of the stack is shown as user frames. The main thread says `idle at prompt` when it is parked in the event loop. Library-only helper threads (such as prompt_toolkit's asyncio workers) are hidden.
-- **Heap** — GC-tracked object count, allocated blocks, a tracemalloc figure when tracing is active, and the top object types by count.
+Tabs:
+
+- **Stack** — every Python thread (the prompt's own asyncio worker included when present), with its full interesting frame chain. `*` marks frames from your code; unmarked frames are library/bootstrap frames. A thread with no user frames is marked `library-only`, and the main thread shows `idle at prompt` when it is parked in the event loop.
+- **Heap** — GC-tracked object count, allocated blocks, a `tracemalloc` figure when tracing is active, and all GC-tracked object types sorted by count.
 - **Sockets** — open sockets with address family/kind, local and peer addresses, and file descriptor. The prompt/event-loop self-pipe sockets are excluded.
 - **Coroutines** — pending asyncio tasks (with their current coroutine and awaited future type) and standalone coroutine objects. Task-owned coroutine objects are not listed twice.
-- **Files** — open, non-terminal files owned by your code (ptpython/prompt_toolkit files are hidden).
+- **Files** — open, non-terminal files, excluding ptpython/prompt_toolkit internals.
 
-The title shows the sample time and non-zero counts; the section rows list the entries. While the pane is visible, it refreshes about once per second. The status bar shows `[F5] Live` when hidden and `LIVE` while open.
+Keys inside the window:
 
-This is an overview, not a pausing debugger. While the main thread is executing a blocking command, the prompt's UI cannot redraw; the pane is refreshed when the prompt returns, and it shows background threads/coroutines while the prompt is idle. Collection uses `gc.get_objects()`, so on very large heaps the refresh has a cost; F5 hides the pane and stops collection.
+- `1`–`5` switch tabs; `Tab`/`Shift-Tab` cycle tabs.
+- `j`/`k` scroll; `PgUp`/`PgDn` page; `g`/`G` go to the top/bottom.
+- `r` refreshes now; `Space` pauses/resumes automatic sampling.
+- `q`, `Esc` or `F5` closes the window.
+
+The title shows the sample time, whether it is updating or `PAUSED`, and the close key. Tab counts show `Stack`, `Heap`, `Sockets`, `Coroutines` and `Files`. While open the snapshot refreshes about once per second. The status bar shows `[F5] Live` when closed and `LIVE` while open.
+
+This is a live overview, not a pausing debugger. While the main thread is executing a blocking command, the prompt's UI cannot redraw; the next snapshot is rendered when the prompt returns. The window does show background threads/coroutines while the prompt is idle. Collection uses `gc.get_objects()`, so on very large heaps the refresh has a cost; close the window to stop sampling.
 
 ## F8, F7 and F9 at a glance
 
@@ -505,7 +514,7 @@ ptlens profile long_job.py --speedscope profile.json
 python -m pytest
 ```
 
-The suite loads the config and its modules without installing ptpython-lens, types Helix keys, records the example kernel and asyncio code at every level, checks suppression/focus/watches/stop conditions/threads/memory/sampling, round-trips and diffs traces, renders every view, tests the exception-to-trace link, tests the F5 live collector/pane, and runs a nested pytest against the plugin. It needs Python 3.12+ for the tracing tests.
+The suite loads the config and its modules without installing ptpython-lens, types Helix keys, records the example kernel and asyncio code at every level, checks suppression/focus/watches/stop conditions/threads/memory/sampling, round-trips and diffs traces, renders every view, tests the exception-to-trace link, tests the F5 live collector/floating window, and runs a nested pytest against the plugin. It needs Python 3.12+ for the tracing tests.
 
 ## Layout
 
@@ -519,7 +528,7 @@ ptpython_config/
   trace_native.py       strace log parser and syscall-to-trace alignment
   trace_cstacks.py      perf C-stack sampler, perf script parser and alignment
   trace_shell.py        interactive ptpython shell preloaded with a target
-  trace_live.py         F5 live stack/heap/socket/coroutine pane
+  trace_live.py         F5 floating live stack/heap/socket/coroutine window
   trace_viewer.py       F7 viewer, all ten views and overlays
   trace_source.py       shared Pygments highlighting
   exception_viewer.py   F9 explorer and trace cross-link

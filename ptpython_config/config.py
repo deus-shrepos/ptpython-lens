@@ -5,8 +5,8 @@ Linux and WSL location: ~/.config/ptpython/config.py
 Debugging keys
 --------------
 F9 opens the last exception: chained exceptions, frames, source, locals.
-F5 toggles the live runtime window: Python stacks, heap summary, open
-sockets, tasks/coroutines and open files, refreshed while visible.
+F5 toggles the floating live runtime window: tabs for full stacks, heap
+types, open sockets, tasks/coroutines and open files, refreshed while open.
 Each command is compiled as "<repl-N>" so tracebacks show its source.
 
 Trace viewer
@@ -985,7 +985,7 @@ def _install_exception_explorer(repl) -> None:
 
 
 def _install_live_inspector(repl) -> None:
-    """Add the F5 live runtime pane below the prompt, above the status bar."""
+    """Add the F5 floating live runtime window to the prompt layout."""
     # The pane is for the interactive REPL; a bare PythonInput has no eval loop
     # and no place to put the persistent window.
     if not hasattr(repl, "eval") or getattr(repl, "_lens_live", None) is not None:
