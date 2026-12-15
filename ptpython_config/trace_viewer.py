@@ -1,23 +1,28 @@
 """Full-screen viewer for a recorded trace (see trace_recorder.py).
 
-Views (keys 1-5, or Tab):
+Views (number keys 1-9 and 0, or Tab):
 
-Summary   What happened, in sentences: result, concurrency, where the time
-          went, errors and where they were caught, and an outline of calls.
-Tree      Every call nested under its caller: total and self time, a bar
-          for its share of the run, arguments and outcome.
-Steps     Every recorded step in order as a table: time, gap since the
-          previous step (slow gaps highlighted), event, task, function and
-          value. The side pane shows source, stack, locals (changed values
-          marked) and asyncio tasks.
-Timeline  One row per asyncio task: when it ran and when it waited.
+Summary   What happened, in sentences: result, concurrency, time, errors,
+          wait graph, marks, and an outline of calls.
+Tree      Every call nested under its caller with total and self time.
+Steps     The event replay with source, bytecode, stack, locals and tasks.
+Flow      A sequence diagram between objects, coroutines and tasks.
+Objects   Attribute history and holders for your own objects.
+Timeline  Task/thread lanes, awaits, wait-for edges and overlap.
 Profile   Self and total time per function, sortable.
+Source    Per-line hit/time heat map of a whole file.
+Memory    Net allocations by line, with approximate values per task.
+Flame     Inclusive sampled stack tree from tracing.mode = "sample"/"both".
 
-/ filters Steps, Tree and Profile by text. ? shows the glossary.
+H is trace history, S is settings, v opens the value pager, B/a bookmark
+or note a step, m shows marked steps, : jumps to a step/time, / filters
+with a regular expression, and Ctrl-E links to the exception explorer.
 """
 
 from __future__ import annotations
 
+import base64
+import copy
 import dis
 import fnmatch
 import importlib.util
@@ -35,6 +40,7 @@ from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.key_binding import ConditionalKeyBindings, KeyBindings, merge_key_bindings
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
@@ -61,6 +67,21 @@ def _load_pretty():
 
 P = _load_pretty()
 duration = P.duration
+
+
+def _load_helper(name: str):
+    module_name = f"_ptpython_config_{name}"
+    module = sys.modules.get(module_name)
+    if module is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{name}.py")
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+SOURCE = _load_helper("trace_source")
 
 STYLE = Style.from_dict(
     {
@@ -101,12 +122,29 @@ STYLE = Style.from_dict(
         "turn": "#d7af5f bold",
         "active": "#d0d0d0 bold",
         "active.sel": "#ffd75f bold",
+        "mark": "#ffd75f bold",
+        "note": "#5fafd7",
+        "syn.keyword": "#ff79c6",
+        "syn.builtin": "#8be9fd",
+        "syn.def": "#50fa7b",
+        "syn.string": "#f1fa8c",
+        "syn.number": "#bd93f9",
+        "syn.comment": "#6272a4",
+        "syn.operator": "#ffb86b",
+        "syn.decorator": "#ffb86b",
+        "syn.class": "#8be9fd",
+        "syn.self": "#f8f8f2 italic",
+        "syn.const": "#bd93f9",
     }
 )
 
-VIEWS = ("summary", "tree", "steps", "flow", "objects", "timeline", "profile")
+# The order is the order of the numbered tabs.  0 selects the tenth view.
+VIEWS = ("summary", "tree", "steps", "flow", "objects", "timeline", "profile",
+         "source", "memory", "flame")
+VIEW_KEYS = {str(i + 1): name for i, name in enumerate(VIEWS[:9])}
+VIEW_KEYS["0"] = VIEWS[9]
 PROFILE_SORTS = ("self", "total", "calls")
-FILTERABLE = ("tree", "steps", "flow", "objects", "profile")
+FILTERABLE = ("tree", "steps", "flow", "objects", "profile", "memory")
 EIGHTHS = " ▏▎▍▌▋▊▉"
 
 
@@ -120,6 +158,15 @@ class _LocalSettings:
 
     def __init__(self) -> None:
         self.suppress: list[str] = []
+        self.focus: list[str] = []
+        self.watchpoints: list[str] = []
+        self.tracepoints: list = []
+        self.stop_conditions: list[str] = []
+        self.mode = "events"
+        self.memory = False
+        self.include_libraries = False
+        self.library_stubs = False
+        self.session = None
         self.c_calls = self.lines = self.bytecode = False
 
     def add(self, pattern: str) -> None:
@@ -129,6 +176,40 @@ class _LocalSettings:
     def remove(self, pattern: str) -> None:
         if pattern in self.suppress:
             self.suppress.remove(pattern)
+
+    def focus_on(self, pattern: str) -> None:
+        if pattern.strip() and pattern.strip() not in self.focus:
+            self.focus.append(pattern.strip())
+
+    def unfocus(self, pattern: str) -> None:
+        if pattern in self.focus:
+            self.focus.remove(pattern)
+
+    def add_watch(self, expression: str) -> None:
+        if expression.strip() and expression.strip() not in self.watchpoints:
+            self.watchpoints.append(expression.strip())
+
+    def remove_watch(self, expression: str) -> None:
+        if expression in self.watchpoints:
+            self.watchpoints.remove(expression)
+
+    def tracepoint(self, pattern: str, condition: str = "", action: str = "mark"):
+        class Point:
+            def __init__(self, p, c, a):
+                self.pattern, self.condition, self.action = p, c, a
+        point = Point(pattern.strip(), condition.strip(), action)
+        self.tracepoints.append(point)
+        return point
+
+    def remove_tracepoint(self, pattern: str) -> None:
+        self.tracepoints = [t for t in self.tracepoints if t.pattern != pattern.strip()]
+
+    def stop_when(self, condition: str) -> None:
+        if condition.strip() and condition.strip() not in self.stop_conditions:
+            self.stop_conditions.append(condition.strip())
+
+    def clear_stop_conditions(self) -> None:
+        self.stop_conditions.clear()
 
     def function_rule(self, qualname: str):
         for p in self.suppress:
@@ -364,6 +445,7 @@ class Lane:
     coroutine: str  # qualname of the task's first traced frame
     plain: str = ""  # wording for the Summary
     runs: list[Run] = field(default_factory=list)
+    thread: str = ""  # thread that ran this task (multi-thread recordings)
 
     @property
     def start_ns(self) -> int:
@@ -387,21 +469,22 @@ def build_timeline(trace: Trace, command: str) -> list[Lane]:
     A run is a stretch of consecutive steps from one task: the task had the
     event loop then. The gaps between runs are waits.
     """
-    lanes: dict[str, Lane] = {}
+    lanes: dict[tuple[str, str], Lane] = {}
     previous = None
     for i, e in enumerate(trace.events):
         task = e.task or ""
-        lane = lanes.get(task)
+        key = (task, e.thread or "")
+        lane = lanes.get(key)
         if lane is None:
-            lane = lanes[task] = Lane(task, trace.nodes[e.node].name)
-        if task == previous and lane.runs:
+            lane = lanes[key] = Lane(task, trace.nodes[e.node].name, thread=e.thread or "")
+        if key == previous and lane.runs:
             run = lane.runs[-1]
             run.end_ns = e.t_ns
             run.last_event = i
         else:
             lane.runs.append(Run(e.t_ns, e.t_ns, i, i, ""))
         lane.runs[-1].waits_on = e.value if e.kind == "yield" else ""
-        previous = task
+        previous = key
 
     for lane in lanes.values():
         if not lane.task:
@@ -413,6 +496,146 @@ def build_timeline(trace: Trace, command: str) -> list[Lane]:
         else:
             lane.plain = lane.task
     return list(lanes.values())
+
+
+@dataclass(slots=True)
+class WaitEdge:
+    source: str
+    target: str
+    wait_ns: int
+    snapshots: int
+
+
+@dataclass(slots=True)
+class Causality:
+    edges: list[WaitEdge]
+    chain: list[str]
+    chain_ns: int
+
+
+def build_causality(trace: Trace) -> Causality:
+    """Which asyncio task waited for which, from the task snapshots.
+
+    TaskState.waiting_on_task is filled by the recorder when it can see that
+    a task is awaiting another Task object.  Between snapshots the same wait
+    is charged to the edge until it disappears, which gives a useful duration
+    without requiring an event per millisecond.  The longest chain in that
+    wait-for graph is reported as an observed critical chain; it is a chain of
+    waiting, not a claim about CPU scheduling.
+    """
+    events = trace.events
+    edges: dict[tuple[str, str], list[int]] = {}
+    snapshot_at = [i for i, e in enumerate(events) if e.tasks]
+    for k, i in enumerate(snapshot_at):
+        next_i = snapshot_at[k + 1] if k + 1 < len(snapshot_at) else len(events) - 1
+        if next_i <= i:
+            next_i = i + 1
+        dt = max(events[min(next_i, len(events) - 1)].t_ns - events[i].t_ns, 0)
+        seen = set()
+        for state in events[i].tasks or ():
+            target = getattr(state, "waiting_on_task", "")
+            if state.name and target and state.name != target:
+                key = (state.name, target)
+                if key in seen:
+                    continue
+                seen.add(key)
+                item = edges.setdefault(key, [0, 0])
+                item[0] += dt
+                item[1] += 1
+    wait_edges = [WaitEdge(a, b, vals[0], vals[1]) for (a, b), vals in edges.items()]
+    wait_edges.sort(key=lambda e: e.wait_ns, reverse=True)
+
+    graph: dict[str, list[WaitEdge]] = {}
+    for edge in wait_edges:
+        graph.setdefault(edge.source, []).append(edge)
+    best: list[str] = []
+    best_ns = 0
+    visiting: set[str] = set()
+
+    def walk(task: str, chain: list[str], total: int) -> None:
+        nonlocal best, best_ns
+        if total > best_ns:
+            best, best_ns = chain[:], total
+        if task in visiting:
+            return
+        visiting.add(task)
+        for edge in graph.get(task, ()):
+            if edge.target in chain:
+                continue
+            chain.append(edge.target)
+            walk(edge.target, chain, total + edge.wait_ns)
+            chain.pop()
+        visiting.discard(task)
+
+    for task in sorted(graph):
+        walk(task, [task], 0)
+    return Causality(wait_edges, best, best_ns)
+
+
+@dataclass(slots=True)
+class ThreadWait:
+    """A blocking call whose interval overlaps work on other threads."""
+
+    waiter: str
+    function: str
+    start_ns: int
+    end_ns: int
+    threads: tuple[str, ...]
+    events: int
+
+
+_BLOCKING_NAMES = ("acquire", "wait", "join", "recv", "accept", "sleep", "get")
+
+
+def _looks_blocking(name: str) -> bool:
+    low = name.lower()
+    return any(word in low for word in _BLOCKING_NAMES)
+
+
+def build_thread_waits(trace: Trace) -> list[ThreadWait]:
+    """Find blocking C calls or library stubs that span another thread's work.
+
+    This is an observation from timestamps, not lock instrumentation: a long
+    ``lock.acquire`` with events from another thread inside its interval is
+    shown as "this thread was blocked while that thread ran".  Recording C
+    calls (and library stubs/focus when the blocking call lives in a library)
+    makes this richer.
+    """
+    events = trace.events
+    if len({e.thread for e in events if e.thread}) < 2:
+        return []
+    waits: list[ThreadWait] = []
+    for e in events:
+        if e.kind != "ccall" or e.dur_ns is None or e.dur_ns <= 200_000:
+            continue
+        name = e.value.split("  on ", 1)[0].split("(", 1)[0].strip()
+        if not _looks_blocking(name):
+            continue
+        other = [
+            x for x in events
+            if x.thread != e.thread and e.t_ns <= x.t_ns <= e.t_ns + e.dur_ns
+        ]
+        if other:
+            waits.append(ThreadWait(
+                e.thread, name, e.t_ns, e.t_ns + e.dur_ns,
+                tuple(sorted({x.thread for x in other if x.thread})), len(other),
+            ))
+    for node in trace.nodes:
+        if not getattr(node, "stub", False) or node.end_ns is None or node.duration_ns <= 200_000:
+            continue
+        if not _looks_blocking(node.name):
+            continue
+        other = [
+            x for x in events
+            if x.thread != node.thread and node.start_ns <= x.t_ns <= node.end_ns
+        ]
+        if other:
+            waits.append(ThreadWait(
+                node.thread, node.name, node.start_ns, node.end_ns,
+                tuple(sorted({x.thread for x in other if x.thread})), len(other),
+            ))
+    waits.sort(key=lambda w: w.end_ns - w.start_ns, reverse=True)
+    return waits
 
 
 @dataclass(slots=True)
@@ -711,14 +934,13 @@ def build_flow(trace: Trace, names: Names, collapse: bool) -> tuple[list[FlowLan
     return lanes, rows
 
 
-_RENAMED: set[int] = set()
-
-
 def rename_trace(trace: Trace, names: Names) -> None:
-    """Rewrite internal labels (Task#2) in a trace's values, once."""
-    if id(trace) in _RENAMED:
-        return
-    _RENAMED.add(id(trace))
+    """Rewrite internal labels (Task#2) in a trace's values.
+
+    Viewers and exporters call this on a copy, so it is intentionally not
+    cached by object id (ids can be reused after a trace is garbage
+    collected).
+    """
     r = names.rename
     for n in trace.nodes:
         n.args = r(n.args)
@@ -731,7 +953,11 @@ def rename_trace(trace: Trace, names: Names) -> None:
         if e.locals:
             e.locals = tuple((k, r(v)) for k, v in e.locals)
         if e.tasks:
-            e.tasks = tuple(type(st)(st.name, st.state, st.coroutines, r(st.waiting_on)) for st in e.tasks)
+            e.tasks = tuple(
+                type(st)(st.name, st.state, st.coroutines, r(st.waiting_on),
+                         getattr(st, "waiting_on_task", ""))
+                for st in e.tasks
+            )
     for p in trace.participants:
         p.initial = {k: r(v) for k, v in p.initial.items()}
     trace.changes[:] = [
@@ -788,8 +1014,19 @@ class ObjectStates:
 
 
 class TraceViewer:
-    def __init__(self, trace: Trace, settings=None, input=None, output=None) -> None:
+    def __init__(self, trace: Trace, settings=None, input=None, output=None,
+                 exception=None, history=None, history_index=None,
+                 start_event: int | None = None, jump_to_exception: bool = False,
+                 jump_name: str | None = None,
+                 jump_line: int | None = None) -> None:
+        # Work on a copy: Names.rename() rewrites values in place, but the
+        # history and saved file must keep the original trace pristine.
+        self.original_trace = trace
+        trace = copy.deepcopy(trace)
         self.trace = trace
+        self.exception = exception
+        self.history = list(history) if history is not None else []
+        self.history_index = history_index
         # Shared with the recorder: suppressions added here also apply to
         # the next recording. A standalone viewer gets a private one.
         self.settings = settings if settings is not None else _LocalSettings()
@@ -911,7 +1148,54 @@ class TraceViewer:
         self.profile_cursor = 0
         self.profile_top = 0
 
+        # New views and interaction state.
+        self.multi_thread = len({lane.thread for lane in self.lanes if lane.thread}) > 1
+        self.causality = build_causality(trace)
+        self.thread_waits = build_thread_waits(trace)
+        self.bookmarks: set[int] = set(trace.bookmarks)
+        self.notes: dict[int, str] = dict(trace.notes)
+        self.marks_only = False
+        self.kind_filter: str | None = None
+        self.show_history = False
+        self.show_value = False
+        self.value_text = ""
+        self.value_top = 0
+        self.history_cursor = len(self.history) - 1 if self.history else 0
+        self.source_files: list[str] = []
+        self.source_file_index = 0
+        self.source_cursor = 0
+        self.source_top = 0
+        self._source_stats: dict[str, dict[int, list]] = {}
+        self._source_cache: dict[str, tuple[list[str], list[list[tuple[str, str]]]]] = {}
+        self.source_file = ""
+        self._build_source_files()
+        self.memory_all = list(trace.memory.stats) if trace.memory is not None else []
+        self.memory_rows = list(self.memory_all)
+        self.memory_cursor = 0
+        self.memory_top = 0
+        self.sampling_stats: list = []
+        self.flame_rows: list[tuple[int, object]] = []
+        self.flame_cursor = 0
+        self.flame_top = 0
+        self._build_sampling()
+
         self._apply_filter()
+        self.failing_event = None
+        if jump_name is not None and events:
+            self.failing_event = self._find_frame_event(jump_name, jump_line)
+            if self.failing_event is not None:
+                self.view = "steps"
+                self._goto_event(self.failing_event)
+        elif jump_to_exception and events:
+            self.failing_event = self._find_exception_event()
+            if self.failing_event is not None:
+                self.view = "steps"
+                self._goto_event(self.failing_event)
+        elif start_event is not None and events:
+            self.view = "steps"
+            self._goto_event(start_event)
+        elif exception is not None and events:
+            self.failing_event = self._find_exception_event()
 
         self.search_buffer = Buffer(multiline=False)
         self.app: Application[None] = Application(
@@ -919,16 +1203,118 @@ class TraceViewer:
             key_bindings=self._create_key_bindings(),
             style=STYLE,
             full_screen=True,
-            mouse_support=False,
+            mouse_support=True,
             input=input,
             output=output,
         )
 
+    def _sync_annotations(self) -> None:
+        self.original_trace.bookmarks = tuple(sorted(self.bookmarks))
+        self.original_trace.notes = dict(self.notes)
+
+    async def run_async(self, **kwargs):
+        try:
+            return await self.app.run_async(**kwargs)
+        finally:
+            self._sync_annotations()
+
+    def run(self, **kwargs):
+        try:
+            return self.app.run(**kwargs)
+        finally:
+            self._sync_annotations()
+
+    # ====================================================== source / sampling
+
+    def _build_source_files(self) -> None:
+        counts: dict[str, int] = {}
+        for e in self.trace.events:
+            node = self.trace.nodes[e.node]
+            counts[node.filename] = counts.get(node.filename, 0) + 1
+        for node in self.trace.nodes:
+            counts.setdefault(node.filename, 0)
+        files = []
+        for filename in sorted(counts, key=lambda f: (-counts[f], f)):
+            try:
+                lines = linecache.getlines(filename)
+            except Exception:
+                lines = []
+            if lines:
+                files.append(filename)
+        self.source_files = files
+        if files:
+            self.source_file = files[0]
+
+    def _source_lines(self, filename: str):
+        cached = self._source_cache.get(filename)
+        if cached is None:
+            try:
+                text = "".join(linecache.getlines(filename))
+            except Exception:
+                text = ""
+            lines = text.splitlines()
+            cached = (lines, SOURCE.lex_lines(text))
+            self._source_cache[filename] = cached
+        return cached
+
+    def _line_stats(self, filename: str) -> dict[int, list]:
+        cached = self._source_stats.get(filename)
+        if cached is not None:
+            return cached
+        events = self.trace.events
+        nodes = self.trace.nodes
+        data: dict[int, list] = {}
+        for i, e in enumerate(events):
+            node = nodes[e.node]
+            if node.filename != filename:
+                continue
+            line = e.lines[-1] if e.lines else node.firstlineno
+            if not line:
+                continue
+            item = data.setdefault(line, [0, 0, -1, 0])
+            item[0] += 1
+            if i + 1 < len(events):
+                item[1] += max(events[i + 1].t_ns - e.t_ns, 0)
+            item[2] = i
+            if e.marks or i in self.bookmarks or i in self.notes:
+                item[3] += 1
+        self._source_stats[filename] = data
+        return data
+
+    def _build_sampling(self) -> None:
+        profile = self.trace.sampling
+        if profile is None:
+            return
+        try:
+            S = _load_helper("trace_sampling")
+        except Exception:
+            return
+        self.sampling_stats = S.summarize_samples(profile)
+        root = S.build_flame(profile)
+
+        rows: list[tuple[int, object]] = []
+
+        def walk(node, depth: int) -> None:
+            rows.append((depth, node))
+            children = sorted(node.children.values(), key=lambda n: n.samples, reverse=True)
+            for child in children:
+                walk(child, depth + 1)
+
+        for child in sorted(root.children.values(), key=lambda n: n.samples, reverse=True):
+            walk(child, 0)
+        self.flame_rows = rows
+
+    # ============================================================ filters etc
+
     # ============================================================ filter
 
     def _matches(self, *texts: str) -> bool:
+        if not self.filter_text:
+            return True
+        if self._filter_re is not None:
+            return any(self._filter_re.search(t) for t in texts)
         needle = self.filter_text.lower()
-        return not needle or any(needle in t.lower() for t in texts)
+        return any(needle in t.lower() for t in texts)
 
     def _compute_hidden(self) -> None:
         """Calls and steps matching a suppression pattern, hidden from views.
@@ -972,12 +1358,22 @@ class TraceViewer:
         e = self.trace.events[i]
         if self.hidden_events[i]:
             return False
+        if self.kind_filter is not None and e.kind != self.kind_filter:
+            return False
+        if self.marks_only and not (e.marks or i in self.bookmarks or i in self.notes):
+            return False
         kinds = self.show.get(view)
         return kinds is None or kinds.get(e.kind, True)
 
     def _apply_filter(self) -> None:
         t = self.trace
         nodes = t.nodes
+        self._filter_re = None
+        if self.filter_text:
+            try:
+                self._filter_re = re.compile(self.filter_text, re.IGNORECASE)
+            except re.error:
+                self._filter_re = None
         self._compute_hidden()
         # Steps: keep the cursor on the same step when possible.
         current = self.step_ids[self.step_cursor] if self.step_ids else 0
@@ -997,7 +1393,8 @@ class TraceViewer:
                 if self._shown("flow", i)
                 and (self.flow_show_folded or not row.folded)
                 and (not self.flow_focus or self._flow_involves(i, self.flow_lane))
-                and self._matches(row.label, lanes[row.dst].label,
+                and self._matches(row.label,
+                                  lanes[row.dst].label if row.dst >= 0 else "the prompt",
                                   lanes[row.src].label if row.src >= 0 else "")
             ]
             self.flow_cursor = max(bisect_right(self.flow_ids, current_flow) - 1, 0)
@@ -1006,7 +1403,9 @@ class TraceViewer:
         self.object_rows = [
             p.id for p in sorted(parts, key=lambda p: (p.kind != "object", p.id))
             if p.kind in ("object", "coroutine", "generator", "async generator")
-            and self._matches(self.names(p.id), p.type_name, *self.object_states.state_at(p.id, len(t.events)) or ())
+            and self._matches(self.names(p.id), p.type_name,
+                              *(self.object_states.state_at(p.id, len(t.events)) or {}).keys(),
+                              *(self.object_states.state_at(p.id, len(t.events)) or {}).values())
         ]
         self.object_cursor = min(self.object_cursor, max(len(self.object_rows) - 1, 0))
         # Profile.
@@ -1017,6 +1416,10 @@ class TraceViewer:
         ]
         self._sort_profile()
         self.profile_cursor = 0
+        # Memory.
+        self.memory_rows = [s for s in self.memory_all
+                            if self._matches(s.filename, str(s.line))]
+        self.memory_cursor = min(self.memory_cursor, max(len(self.memory_rows) - 1, 0))
         # Tree: matching calls plus their ancestors.
         if self.filter_text:
             keep: set[int] = set()
@@ -1030,6 +1433,16 @@ class TraceViewer:
             self.expanded |= {n for n in keep if nodes[n].children}
         else:
             self.tree_keep = None
+        if self.marks_only:
+            marked: set[int] = set()
+            for i, e in enumerate(t.events):
+                if e.marks or i in self.bookmarks or i in self.notes:
+                    n: int | None = e.node
+                    while n is not None and n not in marked:
+                        marked.add(n)
+                        n = nodes[n].parent
+            self.tree_keep = marked if self.tree_keep is None else (self.tree_keep & marked)
+            self.expanded |= {n for n in self.tree_keep if nodes[n].children}
         self._rebuild_tree_rows()
         self.tree_cursor = min(self.tree_cursor, max(len(self.tree_rows) - 1, 0))
 
@@ -1054,9 +1467,17 @@ class TraceViewer:
         self.search_window = Window(
             BufferControl(self.search_buffer),
             height=1,
-            get_line_prefix=lambda line, wrap: [
-                ("class:filter", " suppress (e.g. Kernel.handle, *.event, file.py:42): "
-                 if self.prompt_mode == "suppress" else " filter: ")],
+            get_line_prefix=lambda line, wrap: [(f"class:{'error' if self.prompt_mode == 'note' else 'filter'}", {
+                "suppress": " suppress (e.g. Kernel.handle, *.event, file.py:42): ",
+                "focus": " also trace module/package: ",
+                "watch": " watch expression (e.g. task.state, len(queue)): ",
+                "tracepoint": " tracepoint function or file:line: ",
+                "stop": " stop when (safe expression): ",
+                "note": " note for this step: ",
+                "goto": " go to step / time / percent (e.g. 42, 1.5s, 50%): ",
+                "export_html": " write HTML report (with walkthrough) to: ",
+                "export_json": " write trace JSON to: ",
+            }.get(self.prompt_mode, " filter: "))],
         )
         self.single_window = single = Window(
             FormattedTextControl(self._single_pane, focusable=True, show_cursor=False), wrap_lines=True)
@@ -1106,16 +1527,28 @@ class TraceViewer:
         )
 
     def _header(self) -> StyleAndTextTuples:
+        if self.trace.sampling is not None and not self.trace.events:
+            count = f"{self.trace.sampling.count} samples"
+        else:
+            count = f"{plural(len(self.trace.nodes), 'call')}, {plural(len(self.trace.events), 'step')}"
         out: StyleAndTextTuples = [
             ("bold", f" {self.command}"),
-            ("", f"   {duration(self.span_ns)}, {plural(len(self.trace.nodes), 'call')}"
-                 f", {plural(len(self.trace.events), 'step')}   "),
+            ("", f"   {duration(self.span_ns)}, {count}   "),
         ]
-        for i, name in enumerate(VIEWS, 1):
+        key_for = {name: key for key, name in VIEW_KEYS.items()}
+        for name in VIEWS:
             style = "class:tab.active" if name == self.view and not self.show_help else "class:tab"
-            out.append((style, f" {i} {name.capitalize()} "))
+            out.append((style, f" {key_for[name]} {name.capitalize()} "))
+        if self.trace.sampling is not None:
+            out.append(("class:dim", f"  {self.trace.sampling.count} samples"))
         if self.filter_text:
             out.append(("", f"   filter: '{self.filter_text}'"))
+        if self.kind_filter:
+            out.append(("class:filter", f"   kind: {self.kind_filter}"))
+        if self.marks_only:
+            out.append(("class:mark", "   marked only"))
+        if self.bookmarks or self.notes:
+            out.append(("class:mark", f"   ★{len(self.bookmarks)} note {len(self.notes)}"))
         if self.hidden_nodes:
             out.append(("class:hidden", f"   {len(self.hidden_nodes)} calls suppressed (S)"))
         if self.message:
@@ -1124,9 +1557,13 @@ class TraceViewer:
 
     def _footer(self) -> StyleAndTextTuples:
         if self.show_settings:
-            return [("", " c l b record C calls / lines / bytecode   a add   d delete   j/k move   S q Esc close")]
+            return [("", " c l b m u record levels   p mode   i focus   w watch   t tracepoint   o stop   a suppress   d delete   j/k move   S q Esc close")]
         if self.show_help:
             return [("", " ? q Esc close help")]
+        if self.show_history:
+            return [("", " j/k choose   Enter open   q/Esc close")]
+        if self.show_value:
+            return [("", " j/k scroll   y copy via terminal clipboard   v/Esc close")]
         keys = {
             "flow": "j/k step  [ ] lifeline  f only it" + (" (on)" if self.flow_focus else "")
                     + "  e " + ("expand chains" if self.flow_collapse else "group by task")
@@ -1135,19 +1572,27 @@ class TraceViewer:
             "summary": "j/k scroll",
             "tree": "j/k move  h/l fold/unfold  E/C all  Enter steps",
             "steps": "j/k step  o over  u out  n/N same call  t tree",
-            "timeline": "j/k task  h/l run  Enter steps",
+            "timeline": "j/k lane  h/l run  Enter steps",
             "profile": f"j/k move  s sort ({self.profile_sort})  Enter tree",
+            "source": "j/k line  [ ] file  Enter steps at line  o open value",
+            "memory": "j/k allocation  Enter source line",
+            "flame": "j/k frame  details on the right",
         }[self.view]
         if self.view in ("steps", "flow"):
-            keys += "  c s b C calls/lines/bytecode"
+            keys += "  c s b C calls/lines/bytecode  . , event kind"
         if self.view in ("tree", "steps", "flow", "profile"):
             keys += "  x suppress"
+        if self.view in ("tree", "steps", "flow", "profile", "source"):
+            keys += "  i focus module"
         if self.view in FILTERABLE:
             keys += "  / filter" + ("  Esc clear" if self.filter_text else "")
+        keys += "  m marked  B bookmark  a note  v value  H history  : goto  W HTML  J JSON"
+        if self.exception is not None:
+            keys += "  c-e exception"
         return [("", f" {keys}   S settings  ? help  q quit")]
 
     def _overlay(self) -> bool:
-        return self.show_help or self.show_settings
+        return self.show_help or self.show_settings or self.show_history or self.show_value
 
     def _focus_main(self, app) -> None:
         if self._overlay() or self.view == "summary":
@@ -1162,6 +1607,10 @@ class TraceViewer:
             return self._settings_pane()
         if self.show_help:
             return self._help()
+        if self.show_history:
+            return self._history_pane()
+        if self.show_value:
+            return self._value_pane()
         lines = self._summary_lines()
         height = self._body_height()
         self.summary_top = max(0, min(self.summary_top, len(lines) - height))
@@ -1178,6 +1627,9 @@ class TraceViewer:
             "timeline": self._timeline_lines,
             "profile": self._profile_lines,
             "objects": self._objects_lines,
+            "source": self._source_pane,
+            "memory": self._memory_lines,
+            "flame": self._flame_lines,
         }.get(self.view, lambda: [])()
 
     def _right_pane(self) -> StyleAndTextTuples:
@@ -1189,58 +1641,361 @@ class TraceViewer:
             "timeline": self._lane_details,
             "profile": self._function_details,
             "objects": self._object_details,
+            "source": self._source_details,
+            "memory": self._memory_details,
+            "flame": self._flame_details,
         }.get(self.view, lambda: [])()
 
     # ============================================================== help
 
+    def _settings_rows(self):
+        st = self.settings
+        rows: list[tuple[str, object]] = [
+            ("c_calls", True), ("lines", True), ("bytecode", True), ("memory", True),
+            ("library_stubs", True), ("mode", True),
+        ]
+        for pattern in getattr(st, "focus", ()):
+            rows.append(("focus", pattern))
+        for expression in getattr(st, "watchpoints", ()):
+            rows.append(("watch", expression))
+        for point in getattr(st, "tracepoints", ()):
+            rows.append(("tracepoint", point))
+        for condition in getattr(st, "stop_conditions", ()):
+            rows.append(("stop", condition))
+        for pattern in st.suppress:
+            rows.append(("suppress", pattern))
+        self.settings_cursor = min(self.settings_cursor, max(len(rows) - 1, 0))
+        return rows
+
     def _settings_pane(self) -> StyleAndTextTuples:
         st, t = self.settings, self.trace
         recorded = set(t.levels)
+        rows = self._settings_rows()
         out: StyleAndTextTuples = [
             ("class:title", " Trace settings\n"),
-            ("class:dim", "   Recording options apply to the next recording. Suppressions apply to the next\n"
-                          "   recording and hide matching calls in this trace now.\n\n"),
+            ("class:dim", "   Recording options apply to the next recording; suppressions also hide calls\n"
+                          "   in this trace now.  j/k selects, d deletes the selected item.\n\n"),
             ("class:title", " Record\n"),
         ]
-        rows = [
-            ("calls", None, True, "always: calls, returns, yields, resumes, exceptions"),
-            ("C calls", "c", st.c_calls, "calls into C code (builtins, deque.append, coroutine.send) with time"),
-            ("lines", "l", st.lines, "every statement, with locals; attribute changes per statement"),
-            ("bytecode", "b", st.bytecode, "every instruction executed (very detailed, slow)"),
-        ]
-        for name, key, on, what in rows:
-            mark = "[x]" if on else "[ ]"
-            note = "  (in this trace)" if name in recorded else ""
-            out.append(("class:name" if on else "", f"   {mark} {name:<10}"))
-            out.append(("class:filter", f"{key or '':<3}"))
-            out.append(("class:dim", f"{what}{note}\n"))
-        out.append(("", "\n"))
-        out.append(("class:title", " Suppress"))
-        out.append(("class:dim", "   a add   d delete\n"))
-        if not st.suppress:
-            out.append(("class:dim", "   nothing suppressed. Press a, or x on a row in Tree, Steps, Flow or Profile.\n"))
-        for k, pattern in enumerate(st.suppress):
-            skipped = t.suppressed.get(pattern, 0)
-            hidden = self._pattern_hits.get(pattern, 0)
-            notes = []
-            if skipped:
-                notes.append(f"{plural(skipped, 'call')} skipped while recording")
-            if hidden:
-                notes.append(f"{plural(hidden, 'call')} hidden in this trace")
-            line: StyleAndTextTuples = [
-                ("class:name", f"   {fit(pattern, 32)}"),
-                ("class:dim", "  " + ("; ".join(notes) if notes else "no match in this trace")),
-            ]
-            if k == self.settings_cursor:
+        for k, (kind, value) in enumerate(rows):
+            selected = k == self.settings_cursor
+            if kind in ("c_calls", "lines", "bytecode", "memory", "library_stubs"):
+                key = {"c_calls": "c", "lines": "l", "bytecode": "b", "memory": "m",
+                       "library_stubs": "u"}[kind]
+                labels = {"c_calls": "C calls", "lines": "lines", "bytecode": "bytecode",
+                          "memory": "memory", "library_stubs": "lib stubs"}
+                what = {
+                    "c_calls": "calls into C code with time",
+                    "lines": "every statement, with locals; attribute changes per statement",
+                    "bytecode": "every instruction executed (very detailed, slow)",
+                    "memory": "net Python allocations (tracemalloc), shown in the Memory view",
+                    "library_stubs": "library call/return boundaries; i then focuses a module",
+                }[kind]
+                on = bool(getattr(st, kind))
+                note = "  (in this trace)" if labels[kind] in recorded else ""
+                line: StyleAndTextTuples = [
+                    ("class:name" if on else "", f"   {'[x]' if on else '[ ]'} {labels[kind]:<10}"),
+                    ("class:filter", f"{key:<3}"),
+                    ("class:dim", f"{what}{note}"),
+                ]
+            elif kind == "mode":
+                line = [("class:name", f"   mode: {getattr(st, 'mode', 'events'):<8}"),
+                        ("class:filter", "p  "),
+                        ("class:dim", "p cycles events -> both -> sample for the next recording")]
+            elif kind == "focus":
+                line = [("class:name", f"   + {fit(value, 32)}"),
+                        ("class:dim", "  also trace this module/package")]
+            elif kind == "watch":
+                initial = t.watch_initial.get(value)
+                line = [("class:name", f"   w {fit(value, 32)}"),
+                        ("class:dim", "  watch expression" + (f", now {initial}" if initial else ""))]
+            elif kind == "tracepoint":
+                pattern = getattr(value, "pattern", str(value))
+                action = getattr(value, "action", "mark")
+                cond = getattr(value, "condition", "")
+                line = [("class:name", f"   t {fit(pattern, 32)}"),
+                        ("class:dim", f"  {action}" + (f" if {cond}" if cond else ""))]
+            elif kind == "stop":
+                line = [("class:name", f"   o {fit(value, 32)}"),
+                        ("class:dim", "  stop condition")]
+            else:
+                skipped = t.suppressed.get(value, 0)
+                hidden = self._pattern_hits.get(value, 0)
+                notes = []
+                if skipped:
+                    notes.append(f"{plural(skipped, 'call')} skipped while recording")
+                if hidden:
+                    notes.append(f"{plural(hidden, 'call')} hidden in this trace")
+                line = [("class:name", f"   x {fit(value, 32)}"),
+                        ("class:dim", "  " + ("; ".join(notes) if notes else "no match in this trace"))]
+            if selected:
                 line = [(f"{sty} class:sel", tx) for sty, tx in line]
             out.extend(line)
             out.append(("", "\n"))
         out.append(("", "\n"))
-        out.append(("class:dim", "   Patterns: a function's qualified name (Kernel.handle, TinyLoop.event, *.event,\n"
-                                 "   Kernel.*) or a statement's location (tinyloop.py:42, <repl-3>:5), which\n"
-                                 "   suppresses the calls made on that line. A suppressed call still runs, and\n"
-                                 "   everything it calls is suppressed with it.\n"))
+        out.append(("class:title", " Add\n"))
+        out.append(("class:dim",
+                    "   i focus module/package   w watch expression   t tracepoint   o stop condition\n"
+                    "   a suppress pattern       c/l/b/m/u record levels\n"))
+        out.append(("class:dim",
+                    "   Suppress patterns: a function's qualified name (Kernel.handle, *.event) or\n"
+                    "   a statement's location (tinyloop.py:42, <repl-3>:5). A suppressed call still\n"
+                    "   runs, and everything it calls is suppressed with it.\n"
+                    "   Watches, tracepoints and stop conditions are evaluated in a safe expression\n"
+                    "   subset (names, attributes, comparisons, len(), ...) at each recorded step.\n"))
         return out
+
+    def _history_pane(self) -> StyleAndTextTuples:
+        out: StyleAndTextTuples = [
+            ("class:title", " Trace history\n"),
+            ("class:dim", "   newest first; Enter opens the selected trace in this viewer\n\n"),
+        ]
+        if not self.history:
+            out.append(("class:dim", "   no traces in history\n"))
+            return out
+        for k in range(len(self.history) - 1, -1, -1):
+            trace = self.history[k]
+            command = (trace.source.strip().splitlines() or ["the command"])[0]
+            now = "  * current" if self.history_index == k else ""
+            root = trace.nodes[trace.roots[0]] if trace.roots else None
+            failed = "  FAILED" if root is not None and root.exception else ""
+            line = [
+                ("class:name", f" {k + 1:>3}  "),
+                ("", fit(command, 44)),
+                ("class:dim", f"  {duration(trace.duration_ns)}  {len(trace.nodes)} calls"),
+                ("class:error" if failed else "class:dim", failed + now),
+            ]
+            if k == self.history_cursor:
+                line = [(f"{sty} class:sel", tx) for sty, tx in line]
+            out.extend(line)
+            out.append(("", "\n"))
+        return out
+
+    def _current_event_index(self) -> int | None:
+        if not self.trace.events:
+            return None
+        if self.view == "steps" and self.step_ids:
+            return self.step_ids[self.step_cursor]
+        if self.view == "flow":
+            if self.flow_ids:
+                return self.flow_ids[self.flow_cursor]
+            return None
+        if self.view == "tree":
+            node = self._selected_node()
+            if node is not None and self.node_events[node.id]:
+                return self.node_events[node.id][0]
+            return None
+        if self.view == "source":
+            line = self.source_cursor + 1
+            for i, e in enumerate(self.trace.events):
+                node = self.trace.nodes[e.node]
+                if node.filename == self.source_file and (e.lines[-1] if e.lines else 0) == line:
+                    return i
+            return None
+        if self.view == "objects" and self.object_rows:
+            return self.trace.participants[self.object_rows[self.object_cursor]].first_event
+        if self.view == "timeline" and self.lanes:
+            lane = self.lanes[self.lane_cursor]
+            if lane.runs:
+                return lane.runs[self.run_cursor].first_event
+        if self.view == "memory" and self.memory_rows:
+            stat = self.memory_rows[self.memory_cursor]
+            for i, e in enumerate(self.trace.events):
+                node = self.trace.nodes[e.node]
+                line = e.lines[-1] if e.lines else 0
+                if node.filename == stat.filename and line == stat.line:
+                    return i
+        return None
+
+    def _activate_view(self, name: str) -> None:
+        if name == "source":
+            i = self._current_event_index()
+            if i is not None:
+                self._source_set_file(self.trace.nodes[self.trace.events[i].node].filename)
+        self.view = name
+
+    def _open_value(self) -> None:
+        i = self._current_event_index()
+        if i is None:
+            self.message = "select a step first"
+            return
+        e = self.trace.events[i]
+        node = self.trace.nodes[e.node]
+        line = e.lines[-1] if e.lines else 0
+        chunks = [
+            f"Step {i + 1}: {e.kind}  {node.name}",
+            f"{node.filename}:{line}   {self._at(e.t_ns)}"
+            + (f"   task {e.task}" if e.task else "")
+            + (f"   thread {e.thread}" if e.thread else ""),
+            "",
+            "Value:",
+            e.full or e.value or "(none)",
+        ]
+        if e.marks:
+            chunks += ["", "Marks:"] + [f"  {m}" for m in e.marks]
+        if i in self.bookmarks:
+            chunks.append("Bookmarked (b toggles)")
+        if i in self.notes:
+            chunks += ["", "Note:", self.notes[i]]
+        if e.locals:
+            chunks += ["", "Locals:"] + [f"  {k} = {v}" for k, v in e.locals]
+        if e.tasks:
+            chunks += ["", "Tasks:"] + [
+                f"  {st.name} [{st.state}] {' / '.join(st.coroutines)}"
+                + (f" on {st.waiting_on}" if st.waiting_on else "")
+                for st in e.tasks
+            ]
+        self.value_text = "\n".join(chunks)
+        self.value_top = 0
+        self.show_history = False
+        self.show_help = self.show_settings = False
+        self.show_value = True
+
+    def _value_pane(self) -> StyleAndTextTuples:
+        width = max(self._size().columns - 4, 20)
+        lines = []
+        for raw in self.value_text.splitlines() or [""]:
+            lines.extend(_wrap(raw, width) or [""])
+        height = self._body_height() - 1
+        self.value_top = max(0, min(self.value_top, max(len(lines) - height, 0)))
+        out: StyleAndTextTuples = [("class:title", " Value (full recorded representation)\n")]
+        for line in lines[self.value_top : self.value_top + height - 1]:
+            out.append(("", line + "\n"))
+        return out
+
+    def _export_current(self, kind: str, path: str) -> None:
+        store = _load_helper("trace_store")
+        self.trace.bookmarks = tuple(sorted(self.bookmarks))
+        self.trace.notes = dict(self.notes)
+        if not path:
+            path = "ptpython-lens.html" if kind == "html" else "ptpython-lens.json"
+        try:
+            if kind == "html":
+                result = store.export_html(self.trace, path)
+            else:
+                result = store.save_trace(self.trace, path)
+            self.message = f"wrote {result}"
+        except OSError as error:
+            self.message = f"export failed: {error}"
+
+    def _copy_value(self, event) -> None:
+        text = self.value_text
+        try:
+            event.app.clipboard.set_text(text)
+        except Exception:
+            pass
+        try:
+            token = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            event.app.output.write_raw(f"\x1b]52;c;{token}\x07")
+        except Exception:
+            pass
+        self.message = "copied value (OSC 52 terminal clipboard)"
+
+    def _goto_spec(self, spec: str) -> None:
+        """Go to a 1-based step, a percentage (50%) or an offset (1.5s)."""
+        spec = spec.strip()
+        events = self.trace.events
+        if not events or not spec:
+            return
+        index = None
+        try:
+            if spec.endswith("%"):
+                frac = max(0.0, min(float(spec[:-1]) / 100.0, 1.0))
+                target = self.start_ns + int(self.span_ns * frac)
+                times = [e.t_ns for e in events]
+                index = max(bisect_right(times, target) - 1, 0)
+            elif spec.lower().endswith(("ms", "us", "s")):
+                suffixes = {"ms": 1_000_000, "us": 1_000, "s": 1_000_000_000}
+                suffix = next(s for s in ("ms", "us", "s") if spec.lower().endswith(s))
+                offset = float(spec[: -len(suffix)]) * suffixes[suffix]
+                target = self.start_ns + int(offset)
+                times = [e.t_ns for e in events]
+                index = max(bisect_right(times, target) - 1, 0)
+            else:
+                number = int(spec)
+                index = max(min(number - 1, len(events) - 1), 0)
+        except (ValueError, IndexError):
+            self.message = f"cannot parse destination {spec!r}"
+            return
+        if index is None:
+            return
+        if self.filter_text or self.kind_filter or self.marks_only:
+            self.filter_text = ""
+            self.kind_filter = None
+            self.marks_only = False
+            self._apply_filter()
+        self._goto_event(index)
+        self.view = "steps"
+        self.message = f"step {index + 1}"
+
+    def _find_frame_event(self, name: str, line: int | None) -> int | None:
+        """The event for a particular frame selected in the exception viewer."""
+        best = None
+        for i, e in enumerate(self.trace.events):
+            node = self.trace.nodes[e.node]
+            if node.name != name:
+                continue
+            best = i
+            if line is None or (e.lines and e.lines[-1] == line):
+                return i
+        return best
+
+    def _find_exception_event(self) -> int | None:
+        """Index of the final unwind for self.exception, for F9 -> F7 jumps."""
+        trace = self.trace
+        if not trace.events:
+            return None
+        wanted = ""
+        if self.exception is not None:
+            try:
+                wanted = f"{type(self.exception).__name__}: {self.exception}"
+            except Exception:
+                wanted = type(self.exception).__name__
+        candidates = []
+        for i, e in enumerate(trace.events):
+            if e.kind != "unwind" or not trace.nodes[e.node].exception:
+                continue
+            exc = trace.nodes[e.node].exception
+            if not wanted or exc == wanted or exc.split(":", 1)[0] == wanted.split(":", 1)[0]:
+                candidates.append(i)
+        if candidates:
+            # Prefer the deepest failing node, then the latest one.
+            return max(candidates, key=lambda i: (len(trace.events[i].stack), i))
+        for i in range(len(trace.events) - 1, -1, -1):
+            if trace.events[i].kind in ("raise", "unwind"):
+                return i
+        return None
+
+    def _focusable_node(self):
+        """The node the current view is pointing at, for module focus."""
+        if self.view == "tree":
+            return self._selected_node()
+        if self.view in ("steps", "flow"):
+            index = self._current_event_index()
+            if index is not None:
+                return self.trace.nodes[self.trace.events[index].node]
+        if self.view == "profile" and self.profile_rows:
+            f = self.profile_rows[self.profile_cursor]
+            if f.nodes:
+                return self.trace.nodes[f.nodes[0]]
+        if self.view == "source":
+            ids = self._source_events_at_line()
+            if ids:
+                return self.trace.nodes[self.trace.events[ids[0]].node]
+        return None
+
+    @staticmethod
+    def _module_pattern(filename: str) -> str:
+        """Best import name for a file, falling back to its path."""
+        try:
+            real = os.path.realpath(filename)
+            for name, module in list(sys.modules.items()):
+                candidate = getattr(module, "__file__", None)
+                if candidate and os.path.realpath(candidate) == real:
+                    return name.split(".")[0]
+        except Exception:
+            pass
+        return filename
 
     def _selected_function(self) -> str | None:
         """Qualified name of the function on the selected row, if any."""
@@ -1295,6 +2050,8 @@ class TraceViewer:
             lines.append([("", "   ")] + list(fragments))
 
         if not t.events:
+            if t.sampling is not None:
+                return self._sampling_summary()
             heading("Nothing was recorded")
             para(("", "The command did not run any traced Python code."))
             return lines
@@ -1321,6 +2078,31 @@ class TraceViewer:
         # -- at a glance
         heading("At a glance")
         para(("class:dim", "Recorded: " + ", ".join(t.levels) + "."))
+        if getattr(t, "rule_errors", 0):
+            para(("class:dim", f"Rule expressions did not resolve in {t.rule_errors} frame(s); "
+                  "those steps were skipped for that rule."))
+        if t.sampling is not None:
+            para(("class:wait", f"Also sampled stacks: {t.sampling.count} samples."))
+        if t.stop_reason:
+            para(("class:filter", f"Recording stopped: {t.stop_reason}."))
+        marks = sum(1 for e in t.events if e.marks)
+        if marks or self.bookmarks or self.notes:
+            para(("class:mark",
+                  f"{plural(marks, 'marked step')}, {len(self.bookmarks)} bookmarks, "
+                  f"{len(self.notes)} notes."))
+        if self.causality.edges:
+            para(("class:wait", "Task wait graph: " + ", ".join(
+                f"{e.source} → {e.target} ({duration(e.wait_ns)})"
+                for e in self.causality.edges[:4]) + "."))
+        if len(self.causality.chain) > 1:
+            para(("class:wait", "Longest observed wait chain: "
+                  + " → ".join(self.causality.chain)
+                  + f" ({duration(self.causality.chain_ns)})."))
+        if self.thread_waits:
+            w = self.thread_waits[0]
+            para(("class:wait", f"Thread wait observed: {w.waiter} in {w.function} "
+                  f"for {duration(w.end_ns - w.start_ns)} while "
+                  f"{', '.join(w.threads[:3])} ran {plural(w.events, 'step')}."))
         if t.suppressed:
             listed = ", ".join(f"{p} ({plural(n, 'call')})" for p, n in t.suppressed.items())
             para(("class:hidden", f"Suppressed while recording: {listed}."))
@@ -1410,7 +2192,9 @@ class TraceViewer:
             para(("class:dim", "The command called no traced functions."))
 
         lines.append([])
-        lines.append([("class:dim", " Press 2 for the call tree, 3 to step through, 4 for the timeline, ? for what the words mean.")])
+        lines.append([("class:dim",
+                       " Press 2 for the call tree, 3 to step, 6 for the timeline, "
+                       "8 source, 9 memory, 0 flame; ? explains the words.")])
         return lines
 
     def _fail_line(self, node_id: int) -> int | None:
@@ -1510,6 +2294,8 @@ class TraceViewer:
     def _outcome(self, node: Node) -> StyleAndTextTuples:
         """Outcome column for the Tree, in Python's own terms."""
         out: StyleAndTextTuples = []
+        if getattr(node, "stub", False):
+            out.append(("class:dim", "lib  "))
         if node.exception is not None:
             out.append(("class:error", f"! {node.exception}"))
             parent = self.trace.nodes[node.parent] if node.parent is not None else None
@@ -1579,7 +2365,8 @@ class TraceViewer:
         out: StyleAndTextTuples = [("class:title", f" {real_call(node)}\n\n")]
         kv = lambda k, *v: self._kv(out, k, *v)  # noqa: E731
         kv("defined at", ("", real_loc(node.filename, node.firstlineno)))
-        kv("kind", ("", node.kind))
+        kv("kind", ("", node.kind + (" (library stub; i focuses its module)"
+                                        if getattr(node, "stub", False) else "")))
         if node.parent is not None:
             kv("caller", ("class:name", nodes[node.parent].name))
         if node.task:
@@ -1729,6 +2516,8 @@ class TraceViewer:
         out.append(("class:dim", f"  {real_loc(node.filename, line_no)}"))
         if e.task:
             out.append(("class:dim", f"  task {e.task}"))
+        if e.thread:
+            out.append(("class:dim", f"  thread {e.thread}"))
         out.append(("", "\n "))
         out.extend(self._value_fragments(e, width - 2) or [("class:dim", "(no value)")])
         out.append(("", "\n\n"))
@@ -1856,7 +2645,10 @@ class TraceViewer:
         width = self._left_width()
         task_w = min(max([len("task")] + [len(lane.task or "-") for lane in self.lanes]), 14)
         coro_w = min(max([len("coroutine")] + [len(lane.coroutine) for lane in self.lanes]), 24)
-        bar_w = max(width - task_w - coro_w - 5, 10)
+        thread_w = min(max([len("thread")] + [len(lane.thread or "-") for lane in self.lanes]), 14)
+        if not self.multi_thread:
+            thread_w = 0
+        bar_w = max(width - task_w - coro_w - thread_w - 7, 10)
         span = max(self.span_ns, 1)
 
         def col(ns: int) -> int:
@@ -1869,10 +2661,13 @@ class TraceViewer:
             start = min(max(pos - len(text) // 2, 0), bar_w - len(text))
             ruler[start : start + len(text)] = text
             ticks[pos] = "╵"
+        head = f" {fit('task', task_w)}  {fit('coroutine', coro_w)}  "
+        if self.multi_thread:
+            head += f"{fit('thread', thread_w)}  "
         out: StyleAndTextTuples = [
-            ("class:colhead", f" {fit('task', task_w)}  {fit('coroutine', coro_w)}  ".ljust(task_w + coro_w + 5)),
+            ("class:colhead", head.ljust(task_w + coro_w + thread_w + 7)),
             ("class:dim", "".join(ruler) + "\n"),
-            ("", " " * (task_w + coro_w + 5)),
+            ("", " " * (task_w + coro_w + thread_w + 7)),
             ("class:dim", "".join(ticks) + "\n"),
         ]
         height = self._body_height() - 5
@@ -1888,7 +2683,10 @@ class TraceViewer:
                 for c in range(col(run.start_ns), col(run.end_ns) + 1):
                     cells[c], styles[c] = "█", ("class:current" if selected else "class:running")
             head_style = "class:sel" if li == self.lane_cursor else "class:name"
-            out.append((head_style, f" {fit(lane.task or '-', task_w)}  {fit(lane.coroutine, coro_w)}  "))
+            label = f" {fit(lane.task or '-', task_w)}  {fit(lane.coroutine, coro_w)}  "
+            if self.multi_thread:
+                label += f"{fit(lane.thread or '-', thread_w)}  "
+            out.append((head_style, label))
             run_style, text = styles[0], cells[0]
             for c in range(1, bar_w):
                 if styles[c] == run_style:
@@ -1914,10 +2712,19 @@ class TraceViewer:
         out: StyleAndTextTuples = [("class:title", f" {lane.task or '(no task)'}"),
                                    ("class:dim", f"  {lane.coroutine}\n\n")]
         kv = lambda k, *v: self._kv(out, k, *v)  # noqa: E731
+        if lane.thread:
+            kv("thread", ("", lane.thread))
         kv("alive", ("", f"{self._at(lane.start_ns)} to {self._at(lane.end_ns)}"))
         kv("running", ("class:running", duration(running)), ("class:dim", f"  {percent(running, max(alive, 1))}"))
         kv("waiting", ("class:wait", duration(alive - running)), ("class:dim", f"  {percent(alive - running, max(alive, 1))}"))
         kv("runs", ("", str(len(lane.runs))))
+        involving = [e for e in self.causality.edges
+                     if e.source == lane.task or e.target == lane.task]
+        if involving:
+            kv("waits", ("class:wait", ", ".join(
+                f"{e.source} → {e.target}" for e in involving[:3])))
+        if len(self.causality.chain) > 1 and lane.task in self.causality.chain:
+            kv("chain", ("class:wait", " → ".join(self.causality.chain)))
         out.append(("", "\n"))
         width = max(self._size().columns - self._left_width() - 2, 20)
         out.append(("class:colhead", f"  {'start':>9} {'ran':>9} {'then waited':>12}  waiting on".ljust(width - 1)))
@@ -1933,6 +2740,25 @@ class TraceViewer:
             out.append((f"class:wait{sel}", f"{duration(waited) if waited is not None else '':>12}  "))
             out.append((f"class:dim{sel}", fit(run.waits_on, max(width - 37, 8)).rstrip()))
             out.append(("", "\n"))
+        if lane.task:
+            other = []
+            for candidate in self.lanes:
+                if candidate is lane or not candidate.task:
+                    continue
+                if candidate.start_ns < lane.end_ns and lane.start_ns < candidate.end_ns:
+                    other.append(candidate.task)
+            if other:
+                out.append(("", "\n"))
+                out.append(("class:title", " Overlapped with\n"))
+                out.append(("class:dim", "  " + fit(", ".join(sorted(set(other))), width - 2).rstrip() + "\n"))
+                out.append(("class:dim", "  these tasks were in progress during this lane's lifetime\n"))
+        waits = [w for w in self.thread_waits if w.waiter == lane.thread]
+        if waits:
+            out.append(("", "\n"))
+            out.append(("class:title", " Observed blocking calls\n"))
+            for w in waits[:6]:
+                out.append(("class:wait", f"  {fit(w.function, 24)} {duration(w.end_ns - w.start_ns):>9}"))
+                out.append(("class:dim", f" while {', '.join(w.threads[:3])} ran {plural(w.events, 'step')}\n"))
         return out
 
     # =========================================================== profile
@@ -2012,6 +2838,237 @@ class TraceViewer:
             out.append(("", "\n"))
         return out
 
+
+    # ========================================================== source view
+
+    def _source_set_file(self, filename: str) -> None:
+        if filename in self.source_files:
+            self.source_file_index = self.source_files.index(filename)
+            self.source_file = filename
+            self.source_cursor = 0
+            self.source_top = 0
+
+    def _source_cycle(self, delta: int) -> None:
+        if not self.source_files:
+            return
+        self.source_file_index = (self.source_file_index + delta) % len(self.source_files)
+        self.source_file = self.source_files[self.source_file_index]
+        self.source_cursor = 0
+        self.source_top = 0
+
+    def _source_events_at_line(self) -> list[int]:
+        line = self.source_cursor + 1
+        out = []
+        for i, e in enumerate(self.trace.events):
+            node = self.trace.nodes[e.node]
+            if node.filename == self.source_file and (e.lines[-1] if e.lines else 0) == line:
+                out.append(i)
+        return out
+
+    def _source_pane(self) -> StyleAndTextTuples:
+        if not self.source_files:
+            return [("class:dim", " No source files were found for this trace.\n")]
+        lines, lexed = self._source_lines(self.source_file)
+        stats = self._line_stats(self.source_file)
+        height = self._body_height() - 1
+        total = len(lines)
+        self.source_cursor = max(0, min(self.source_cursor, max(total - 1, 0)))
+        self.source_top = _ensure_visible(self.source_cursor, self.source_top, height)
+        width = self._left_width()
+        name = real_loc(self.source_file)
+        out: StyleAndTextTuples = [
+            ("class:colhead", f" {fit(name, max(width - 24, 12))} {self.source_file_index + 1}/{len(self.source_files)}  [ ] file\n"),
+            ("class:colhead", f" {'line':>5} {'hits':>5} {'time':>9}    code".ljust(width) + "\n"),
+        ]
+        num_w = len(str(total))
+        for row in range(self.source_top, min(self.source_top + height - 1, total)):
+            lineno = row + 1
+            stat = stats.get(lineno)
+            selected = row == self.source_cursor
+            frags: StyleAndTextTuples = [
+                ("class:name" if selected else "class:dim", f" {lineno:>{num_w}} "),
+            ]
+            if stat:
+                frags += [("class:name", f"{stat[0]:>5}")]
+                frags += [("class:time", f" {duration(stat[1]):>9} ")]
+            else:
+                frags += [("class:dim", f"{'':>5} {'':>10}")]
+            mark = "★" if stat and stat[3] else " "
+            frags.append(("class:mark", mark + " "))
+            if selected:
+                frags.append(("class:sel", " "))
+            code_frags = lexed[lineno - 1] if lineno - 1 < len(lexed) else []
+            if not code_frags:
+                code_frags = [("", lines[lineno - 1])]
+            if selected:
+                matched = self.filter_text and self._matches(lines[lineno - 1])
+                frags.append(("class:filter" if matched else "class:sel", ""))
+            for style, text in code_frags:
+                if selected and style:
+                    style = style + " class:sel"
+                frags.append((style, text))
+            if selected:
+                frags = [(f"{style} class:sel" if "class:sel" not in style else style, text)
+                         for style, text in frags]
+            out.extend(frags)
+            out.append(("", "\n"))
+        return out
+
+    def _source_details(self) -> StyleAndTextTuples:
+        if not self.source_files:
+            return []
+        line = self.source_cursor + 1
+        lines, _ = self._source_lines(self.source_file)
+        stat = self._line_stats(self.source_file).get(line)
+        events = self._source_events_at_line()
+        out: StyleAndTextTuples = [
+            ("class:title", f" {real_loc(self.source_file, line)}\n"),
+        ]
+        if 0 < line <= len(lines):
+            out.append(("class:current", f"  {lines[line - 1]}\n"))
+        if stat:
+            self._kv(out, "last step", ("", f"{stat[2] + 1} of {len(self.trace.events)}"))
+            out.append(("class:label", "  hits/time   "))
+            out.append(("", f"{stat[0]} step(s), {duration(stat[1])} on this line\n"))
+        else:
+            out.append(("class:dim", "  no recorded step on this line\n"))
+        if events:
+            out.append(("", "\n"))
+            out.append(("class:title", " Steps on this line\n"))
+            for i in events[:max(self._body_height() - 12, 3)]:
+                e = self.trace.events[i]
+                node = self.trace.nodes[e.node]
+                out.append(("class:dim", f"  {i + 1:>5} {e.kind:<7}"))
+                out.append(("class:name", f" {node.name}  "))
+                out.extend(self._value_fragments(e, max(self._size().columns - self._left_width() - 25, 10)))
+                out.append(("", "\n"))
+            out.append(("class:dim", "  Enter opens the first step; o opens its full value\n"))
+        return out
+
+    # ========================================================= memory view
+
+    def _memory_lines(self) -> StyleAndTextTuples:
+        width = self._left_width()
+        if self.trace.memory is None:
+            return [("class:dim", " Memory was not recorded for this trace.\n"
+                                  " Set tracing.memory = True and record again.\n")]
+        rows = self.memory_rows
+        out: StyleAndTextTuples = [
+            ("class:colhead", f" {'net':>10} {'count':>7}  {'file:line'}".ljust(width) + "\n"),
+        ]
+        height = self._body_height() - 1
+        self.memory_cursor = max(0, min(self.memory_cursor, max(len(rows) - 1, 0)))
+        self.memory_top = _ensure_visible(self.memory_cursor, self.memory_top, height)
+        for i in range(self.memory_top, min(self.memory_top + height, len(rows))):
+            stat = rows[i]
+            text = f"{real_loc(stat.filename, stat.line)}"
+            line: StyleAndTextTuples = [
+                ("class:name" if stat.size > 0 else "class:wait", f" {stat.size / 1024:>+10.1f}K"),
+                ("class:dim", f" {stat.count:>7}  "),
+                ("" if stat.size >= 0 else "class:wait", fit(text, max(width - 22, 10))),
+            ]
+            if i == self.memory_cursor:
+                line = [(f"{sty} class:sel", tx) for sty, tx in line]
+            out.extend(line)
+            out.append(("", "\n"))
+        if not rows:
+            out.append(("class:dim", "  no net allocations were captured\n"))
+        return out
+
+    def _memory_details(self) -> StyleAndTextTuples:
+        if self.trace.memory is None or not self.memory_rows:
+            return []
+        stat = self.memory_rows[self.memory_cursor]
+        line = stat.line
+        out: StyleAndTextTuples = [
+            ("class:title", f" {real_loc(stat.filename, line)}\n\n"),
+        ]
+        self._kv(out, "net", ("class:value", f"{stat.size / 1024:+.1f} KiB"))
+        self._kv(out, "blocks", ("", f"{stat.count:+d}"))
+        self._kv(out, "peak", ("", f"{self.trace.memory.peak / 1024:.1f} KiB"),
+                 ("class:dim", " whole process while recording"))
+        source = linecache.getline(stat.filename, line).strip()
+        if source:
+            out.append(("", "\n"))
+            out.append(("class:title", " Source\n"))
+            out.append(("class:current", f"  {source}\n"))
+        by_task = getattr(self.trace.memory, "by_task", None)
+        if by_task:
+            out.append(("", "\n"))
+            out.append(("class:title", " Approximate net change while each task held control\n"))
+            for name, size in sorted(by_task.items(), key=lambda kv: abs(kv[1]), reverse=True)[:8]:
+                out.append(("class:dim", f"  {fit(name, 24)} {size / 1024:>+9.1f} KiB\n"))
+        out.append(("", "\n"))
+        out.append(("class:dim", "  tracemalloc attributes allocations to the line that made them.\n"
+                                 "  This is net growth, not total allocation volume. Task figures are\n"
+                                 "  sampled at outermost suspensions and are approximate.\n"))
+        return out
+
+    # ======================================================== flame / sample
+
+    def _flame_lines(self) -> StyleAndTextTuples:
+        if self.trace.sampling is None:
+            return [("class:dim", " No sampling data was recorded.\n"
+                                  " Set tracing.mode = 'sample' (or 'both') and record again.\n")]
+        rows = self.flame_rows
+        out: StyleAndTextTuples = [("class:colhead", " samples  flame (inclusive; children follow parent)\n")]
+        height = self._body_height() - 1
+        self.flame_cursor = max(0, min(self.flame_cursor, max(len(rows) - 1, 0)))
+        self.flame_top = _ensure_visible(self.flame_cursor, self.flame_top, height)
+        total = max(self.trace.sampling.count, 1)
+        for i in range(self.flame_top, min(self.flame_top + height, len(rows))):
+            depth, node = rows[i]
+            frac = node.samples / total
+            line: StyleAndTextTuples = [
+                ("class:time", f" {node.samples:>7} "),
+                ("class:bar", bar(frac, 10)),
+                ("", " " + "  " * min(depth, 10)),
+                ("class:name" if depth == 0 else "", fit(node.name, max(self._left_width() - 28 - 2 * depth, 10))),
+            ]
+            if i == self.flame_cursor:
+                line = [(f"{sty} class:sel", tx) for sty, tx in line]
+            out.extend(line)
+            out.append(("", "\n"))
+        if not rows:
+            out.append(("class:dim", "  no stack samples were captured (the command may be too short)\n"))
+        return out
+
+    def _flame_details(self) -> StyleAndTextTuples:
+        if self.trace.sampling is None or not self.flame_rows:
+            return []
+        depth, node = self.flame_rows[self.flame_cursor]
+        profile = self.trace.sampling
+        out: StyleAndTextTuples = [("class:title", f" {node.name}\n\n")]
+        self._kv(out, "samples", ("", f"{node.samples} of {profile.count}"))
+        self._kv(out, "inclusive", ("", f"{100 * node.samples / max(profile.count, 1):.1f}%"))
+        self._kv(out, "interval", ("", f"{profile.interval_ns / 1e6:.2f} ms"))
+        self._kv(out, "threads", ("", ", ".join(profile.threads) or "-"))
+        out.append(("", "\n"))
+        out.append(("class:title", " Children\n"))
+        for child in sorted(node.children.values(), key=lambda n: n.samples, reverse=True)[:12]:
+            out.append(("", f"  {child.samples:>7}  {child.name}\n"))
+        return out
+
+    def _sampling_summary(self) -> list[StyleAndTextTuples]:
+        profile = self.trace.sampling
+        out: list[StyleAndTextTuples] = []
+        out.append([("class:title", " Sampled run")])
+        out.append([("", f"   {profile.count} stack samples, {duration(profile.duration_ns)} wall, "
+                         f"every {profile.interval_ns / 1e6:.2f} ms.")])
+        if profile.dropped:
+            out.append([("class:error", f"   {profile.dropped} samples were dropped at the cap.")])
+        out.append([("", f"   Threads: {', '.join(profile.threads) or 'not recorded'}.")])
+        out.append([])
+        out.append([("class:title", " Sampled functions")])
+        for stat in self.sampling_stats[:20]:
+            out.append([
+                ("class:time", f"   {stat.self_ns / 1e6:>9.2f} ms {stat.self_samples:>5} self  "),
+                ("class:name", stat.name),
+                ("class:dim", f"  {stat.location}"),
+            ])
+        out.append([])
+        out.append([("class:dim", " Press 0 for the flame view, S to change the recording mode.")])
+        return out
 
     # ============================================================== flow
 
@@ -2242,7 +3299,7 @@ class TraceViewer:
         ]
         lanes = self.flow_lanes
         src = "the prompt" if row.src < 0 else lanes[row.src].label
-        dst = lanes[row.dst].label
+        dst = "the prompt" if row.dst < 0 else lanes[row.dst].label
         verb = {"call": "calls", "return": "returns to", "yield": "yields to", "resume": "resumes",
                 "unwind": "raises into"}.get(row.kind)
         if row.internal or verb is None:
@@ -2521,7 +3578,69 @@ class TraceViewer:
         helping = Condition(lambda: self._overlay())
         in_settings = Condition(lambda: self.show_settings)
         filtered = Condition(lambda: bool(self.filter_text))
-        filterable = Condition(lambda: self.view in FILTERABLE and not self.show_help)
+        filterable = Condition(lambda: self.view in FILTERABLE and not self._overlay())
+        in_history = Condition(lambda: self.show_history)
+        in_value = Condition(lambda: self.show_value)
+
+        @common.add("j", filter=in_history)
+        @common.add("down", filter=in_history)
+        @common.add(Keys.ScrollDown, filter=in_history)
+        def _(event):
+            # The history pane is newest-first, so down means older (lower
+            # list index).
+            self.history_cursor = max(self.history_cursor - event.arg, 0)
+
+        @common.add("k", filter=in_history)
+        @common.add("up", filter=in_history)
+        @common.add(Keys.ScrollUp, filter=in_history)
+        def _(event):
+            self.history_cursor = clamp(self.history_cursor + event.arg, len(self.history))
+
+        @common.add("enter", filter=in_history)
+        def _(event):
+            if self.history:
+                event.app.exit(result=("history", self.history[self.history_cursor]))
+
+        @common.add("j", filter=in_value)
+        @common.add("down", filter=in_value)
+        @common.add(Keys.ScrollDown, filter=in_value)
+        def _(event):
+            self.value_top += event.arg
+
+        @common.add("k", filter=in_value)
+        @common.add("up", filter=in_value)
+        @common.add(Keys.ScrollUp, filter=in_value)
+        def _(event):
+            self.value_top = max(self.value_top - event.arg, 0)
+
+        @common.add("y", filter=in_value)
+        def _(event):
+            self._copy_value(event)
+
+        @common.add("c", filter=in_value)
+        def _(event):
+            self._copy_value(event)
+
+        @common.add("H", filter=~helping)
+        def _(event):
+            self.show_history = not self.show_history
+            self.show_help = self.show_settings = self.show_value = False
+            if self.show_history:
+                if self.history:
+                    self.history_cursor = max(
+                        min(self.history_index if self.history_index is not None else len(self.history) - 1,
+                            len(self.history) - 1), 0)
+                self.settings_cursor = 0
+            self._focus_main(event.app)
+
+        @common.add("H", filter=helping & ~in_history)
+        def _(event):
+            self.show_history = True
+            self.show_help = self.show_settings = self.show_value = False
+            self.history_cursor = max(
+                min(self.history_index if self.history_index is not None else len(self.history) - 1,
+                    len(self.history) - 1), 0)
+            self._focus_main(event.app)
 
         @common.add("q", filter=~helping)
         @common.add("c-c")
@@ -2539,20 +3658,25 @@ class TraceViewer:
 
         @common.add("?")
         def _(event):
-            self.show_settings = False
+            self.show_settings = self.show_history = self.show_value = False
             self.show_help = not self.show_help
 
         @common.add("q", filter=helping)
         @common.add("escape", eager=True, filter=helping)
         def _(event):
-            self.show_help = self.show_settings = False
+            self.show_help = self.show_settings = self.show_history = self.show_value = False
             self._focus_main(event.app)
 
         @common.add("S")
         def _(event):
-            self.show_help = False
+            self.show_help = self.show_history = self.show_value = False
             self.show_settings = not self.show_settings
             self.settings_cursor = 0
+            self._focus_main(event.app)
+
+        @common.add("H", filter=in_history)
+        def _(event):
+            self.show_history = False
             self._focus_main(event.app)
 
         sett = KeyBindings()
@@ -2574,31 +3698,94 @@ class TraceViewer:
         def _(event):
             toggle_level("bytecode")
 
+        @sett.add("m")
+        def _(event):
+            toggle_level("memory")
+
+        @sett.add("u")
+        def _(event):
+            toggle_level("library_stubs")
+
+        @sett.add("p")
+        def _(event):
+            modes = ("events", "both", "sample")
+            st = self.settings
+            try:
+                i = modes.index(getattr(st, "mode", "events"))
+            except ValueError:
+                i = 0
+            st.mode = modes[(i + 1) % len(modes)]
+            self.message = f"next recording mode: {st.mode}"
+
         @sett.add("j")
         @sett.add("down")
+        @sett.add("s-down")
+        @sett.add(Keys.ScrollDown)
         def _(event):
-            self.settings_cursor = min(self.settings_cursor + 1, max(len(self.settings.suppress) - 1, 0))
+            rows = self._settings_rows()
+            self.settings_cursor = min(self.settings_cursor + 1, max(len(rows) - 1, 0))
 
         @sett.add("k")
         @sett.add("up")
+        @sett.add("s-up")
+        @sett.add(Keys.ScrollUp)
         def _(event):
             self.settings_cursor = max(self.settings_cursor - 1, 0)
 
+        def add_prompt(mode: str) -> None:
+            self.prompt_mode = mode
+            self.searching = True
+            self.search_buffer.text = ""
+            self.search_buffer.cursor_position = 0
+
         @sett.add("d")
         def _(event):
-            if self.settings.suppress:
-                pattern = self.settings.suppress[self.settings_cursor]
-                self.settings.remove(pattern)
-                self.settings_cursor = max(min(self.settings_cursor, len(self.settings.suppress) - 1), 0)
-                self.message = f"no longer suppressing {pattern}"
+            rows = self._settings_rows()
+            if not rows:
+                return
+            kind, value = rows[self.settings_cursor]
+            removed = None
+            if kind == "focus":
+                self.settings.unfocus(value)
+                removed = f"focus {value}"
+            elif kind == "watch":
+                self.settings.remove_watch(value)
+                removed = f"watch {value}"
+            elif kind == "tracepoint":
+                pattern = getattr(value, "pattern", str(value))
+                self.settings.remove_tracepoint(pattern)
+                removed = f"tracepoint {pattern}"
+            elif kind == "stop":
+                if value in self.settings.stop_conditions:
+                    self.settings.stop_conditions.remove(value)
+                removed = f"stop {value}"
+            elif kind == "suppress":
+                self.settings.remove(value)
+                removed = f"suppress {value}"
+            if removed:
+                self.message = f"removed {removed} for the next recording"
+                self.settings_cursor = max(min(self.settings_cursor, len(self._settings_rows()) - 1), 0)
                 self._apply_filter()
 
         @sett.add("a")
         def _(event):
-            self.prompt_mode = "suppress"
-            self.searching = True
-            self.search_buffer.text = ""
-            event.app.layout.focus(self.search_window)
+            add_prompt("suppress")
+
+        @sett.add("i")
+        def _(event):
+            add_prompt("focus")
+
+        @sett.add("w")
+        def _(event):
+            add_prompt("watch")
+
+        @sett.add("t")
+        def _(event):
+            add_prompt("tracepoint")
+
+        @sett.add("o")
+        def _(event):
+            add_prompt("stop")
 
         @common.add("x", filter=~helping)
         def _(event):
@@ -2609,6 +3796,108 @@ class TraceViewer:
             self.settings.add(name)
             self.message = f"suppressed {name}: hidden now and skipped when recording (S to undo)"
             self._apply_filter()
+
+        @common.add("i", filter=~helping)
+        def _(event):
+            node = self._focusable_node()
+            if node is None:
+                self.message = "select a call first"
+                return
+            if not getattr(node, "stub", False):
+                self.message = "this call is already traced; focus applies to library stubs"
+                return
+            pattern = self._module_pattern(node.filename)
+            self.settings.focus_on(pattern)
+            self.message = f"will trace {pattern} on the next recording (S to undo)"
+
+        @common.add("B", filter=~helping)
+        def _(event):
+            i = self._current_event_index()
+            if i is None:
+                self.message = "select a step first"
+                return
+            if i in self.bookmarks:
+                self.bookmarks.discard(i)
+                self.message = f"bookmark removed from step {i + 1}"
+            else:
+                self.bookmarks.add(i)
+                self.message = f"bookmarked step {i + 1}"
+            self._apply_filter()
+
+        @common.add("a", filter=~helping)
+        def _(event):
+            i = self._current_event_index()
+            if i is None:
+                self.message = "select a step first"
+                return
+            self._note_event = i
+            self.prompt_mode = "note"
+            self.searching = True
+            self.search_buffer.text = self.notes.get(i, "")
+            self.search_buffer.cursor_position = len(self.search_buffer.text)
+            event.app.layout.focus(self.search_window)
+
+        @common.add("m", filter=~helping)
+        def _(event):
+            self.marks_only = not self.marks_only
+            self.message = "showing only marked/bookmarked steps" if self.marks_only else "showing all steps"
+            self._apply_filter()
+
+        @common.add("v", filter=~helping)
+        def _(event):
+            self._open_value()
+            self._focus_main(event.app)
+
+        @common.add("v", filter=in_value)
+        def _(event):
+            self.show_value = False
+            self._focus_main(event.app)
+
+        @common.add(":", filter=~helping)
+        def _(event):
+            self.prompt_mode = "goto"
+            self.searching = True
+            self.search_buffer.text = ""
+            self.search_buffer.cursor_position = 0
+            event.app.layout.focus(self.search_window)
+
+        @common.add("W", filter=~helping)
+        def _(event):
+            self.prompt_mode = "export_html"
+            self.searching = True
+            self.search_buffer.text = "ptpython-lens.html"
+            self.search_buffer.cursor_position = len(self.search_buffer.text)
+            event.app.layout.focus(self.search_window)
+
+        @common.add("J", filter=~helping)
+        def _(event):
+            self.prompt_mode = "export_json"
+            self.searching = True
+            self.search_buffer.text = "ptpython-lens.json"
+            self.search_buffer.cursor_position = len(self.search_buffer.text)
+            event.app.layout.focus(self.search_window)
+
+        @common.add("c-e", filter=Condition(lambda: self.exception is not None and not self._overlay()))
+        def _(event):
+            event.app.exit(result="exception")
+
+        for view in ("steps", "flow"):
+
+            @per_view[view].add(".")
+            def _(event, view=view):
+                kinds = ("call", "return", "yield", "resume", "raise", "unwind", "ccall", "line", "op")
+                i = kinds.index(self.kind_filter) if self.kind_filter in kinds else -1
+                self.kind_filter = kinds[(i + 1) % len(kinds)]
+                self._apply_filter()
+                self.message = f"kind filter: {self.kind_filter}"
+
+            @per_view[view].add(",")
+            def _(event, view=view):
+                kinds = ("call", "return", "yield", "resume", "raise", "unwind", "ccall", "line", "op")
+                i = kinds.index(self.kind_filter) if self.kind_filter in kinds else 0
+                self.kind_filter = kinds[(i - 1) % len(kinds)]
+                self._apply_filter()
+                self.message = f"kind filter: {self.kind_filter}"
 
         for view in ("steps", "flow"):
             for key, kind in (("c", "ccall"), ("s", "line"), ("b", "op")):
@@ -2635,10 +3924,48 @@ class TraceViewer:
         def _(event):
             text = self.search_buffer.text.strip()
             self.searching = False
-            if self.prompt_mode == "suppress":
+            mode = self.prompt_mode
+            if mode == "suppress":
                 if text:
                     self.settings.add(text)
                     self.message = f"suppressing {text}"
+            elif mode == "focus":
+                if text:
+                    self.settings.focus_on(text)
+                    self.message = f"will also trace {text} on the next recording"
+            elif mode == "watch":
+                if text:
+                    try:
+                        self.settings.add_watch(text)
+                        self.message = f"watching {text} on the next recording"
+                    except ValueError as error:
+                        self.message = f"watch failed: {error}"
+            elif mode == "tracepoint":
+                if text:
+                    try:
+                        self.settings.tracepoint(text)
+                        self.message = f"tracepoint {text} on the next recording"
+                    except ValueError as error:
+                        self.message = f"tracepoint failed: {error}"
+            elif mode == "stop":
+                if text:
+                    try:
+                        self.settings.stop_when(text)
+                        self.message = f"stop condition {text} on the next recording"
+                    except ValueError as error:
+                        self.message = f"stop condition failed: {error}"
+            elif mode == "note":
+                index = getattr(self, "_note_event", None)
+                if index is not None and index < len(self.trace.events):
+                    if text:
+                        self.notes[index] = text
+                    else:
+                        self.notes.pop(index, None)
+                    self.message = "note saved" if text else "note removed"
+            elif mode == "goto":
+                self._goto_spec(text)
+            elif mode in ("export_html", "export_json"):
+                self._export_current("html" if mode == "export_html" else "json", text)
             else:
                 self.filter_text = text
             self._apply_filter()
@@ -2652,20 +3979,20 @@ class TraceViewer:
 
         @common.add("tab")
         def _(event):
-            self.show_help = self.show_settings = False
-            self.view = VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)]
+            self.show_help = self.show_settings = self.show_history = self.show_value = False
+            self._activate_view(VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)])
 
         @common.add("s-tab")
         def _(event):
-            self.show_help = self.show_settings = False
-            self.view = VIEWS[(VIEWS.index(self.view) - 1) % len(VIEWS)]
+            self.show_help = self.show_settings = self.show_history = self.show_value = False
+            self._activate_view(VIEWS[(VIEWS.index(self.view) - 1) % len(VIEWS)])
 
-        for number, name in enumerate(VIEWS, 1):
+        for number, name in VIEW_KEYS.items():
 
-            @common.add(str(number))
+            @common.add(number)
             def _(event, name: str = name) -> None:
-                self.show_help = self.show_settings = False
-                self.view = name
+                self.show_help = self.show_settings = self.show_history = self.show_value = False
+                self._activate_view(name)
 
         def clamp(value: int, size: int) -> int:
             return min(max(value, 0), max(size - 1, 0))
@@ -2673,6 +4000,7 @@ class TraceViewer:
         def add_list_moves(kb: KeyBindings, get, set_, size) -> None:
             moves = {
                 ("j",): 1, ("down",): 1, ("k",): -1, ("up",): -1,
+                (Keys.ScrollDown,): 1, (Keys.ScrollUp,): -1,
                 ("c-d",): "half", ("pagedown",): "half", ("c-u",): "-half", ("pageup",): "-half",
             }
             for keys, delta in moves.items():
@@ -2700,11 +4028,13 @@ class TraceViewer:
 
         @s.add("j")
         @s.add("down")
+        @s.add(Keys.ScrollDown)
         def _(event):
             self.summary_top += event.arg
 
         @s.add("k")
         @s.add("up")
+        @s.add(Keys.ScrollUp)
         def _(event):
             self.summary_top = max(self.summary_top - event.arg, 0)
 
@@ -2803,12 +4133,14 @@ class TraceViewer:
 
         @tl.add("j")
         @tl.add("down")
+        @tl.add(Keys.ScrollDown)
         def _(event):
             self.lane_cursor = clamp(self.lane_cursor + 1, len(self.lanes))
             self.run_cursor = 0
 
         @tl.add("k")
         @tl.add("up")
+        @tl.add(Keys.ScrollUp)
         def _(event):
             self.lane_cursor = clamp(self.lane_cursor - 1, len(self.lanes))
             self.run_cursor = 0
@@ -2954,6 +4286,68 @@ class TraceViewer:
                     self._apply_filter()
                 self._select_node(rows[self.profile_cursor].nodes[0])
                 self.view = "tree"
+
+        # -- source heat map
+        sc = per_view["source"]
+        add_list_moves(sc, lambda: self.source_cursor,
+                       lambda v: setattr(self, "source_cursor", v),
+                       lambda: len(self._source_lines(self.source_file)[0]) if self.source_file else 0)
+
+        @sc.add("]")
+        @sc.add("l")
+        @sc.add("right")
+        def _(event):
+            self._source_cycle(+1)
+
+        @sc.add("[")
+        @sc.add("h")
+        @sc.add("left")
+        def _(event):
+            self._source_cycle(-1)
+
+        @sc.add("enter")
+        def _(event):
+            ids = self._source_events_at_line()
+            if ids:
+                self._goto_event(ids[0])
+                self.view = "steps"
+
+        @sc.add("o")
+        def _(event):
+            ids = self._source_events_at_line()
+            if ids:
+                self._goto_event(ids[0])
+                self._open_value()
+                self._focus_main(event.app)
+
+        # -- memory
+        mm = per_view["memory"]
+        add_list_moves(mm, lambda: self.memory_cursor,
+                       lambda v: setattr(self, "memory_cursor", v),
+                       lambda: len(self.memory_rows))
+
+        @mm.add("enter")
+        def _(event):
+            if not self.memory_rows:
+                return
+            stat = self.memory_rows[self.memory_cursor]
+            for i, e in enumerate(self.trace.events):
+                node = self.trace.nodes[e.node]
+                line = e.lines[-1] if e.lines else 0
+                if node.filename == stat.filename and line == stat.line:
+                    self._goto_event(i)
+                    self.view = "steps"
+                    return
+            self._source_set_file(stat.filename)
+            if self.source_file == stat.filename:
+                self.source_cursor = min(max(stat.line - 1, 0), max(len(self._source_lines(stat.filename)[0]) - 1, 0))
+                self.view = "source"
+
+        # -- flame graph
+        fm = per_view["flame"]
+        add_list_moves(fm, lambda: self.flame_cursor,
+                       lambda v: setattr(self, "flame_cursor", v),
+                       lambda: len(self.flame_rows))
 
         searching = Condition(lambda: self.searching)
         return merge_key_bindings(

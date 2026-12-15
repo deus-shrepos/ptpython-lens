@@ -9,14 +9,19 @@ Each command is compiled as "<repl-N>" so tracebacks show its source.
 
 Trace viewer
 ------------
-F8 toggles recording; each command run while it is on is traced.
-F7 opens the last trace (Python 3.12+), with seven views: Summary, Tree,
-Steps, Flow (sequence diagram between objects, coroutines and the event
-loop), Objects (attribute history of your objects), Timeline and Profile.
+F8 cycles off -> record the next command -> record every command -> off.
+F7 opens the last trace (Python 3.12+), with ten views: Summary, Tree,
+Steps, Flow, Objects, Timeline, Profile, Source heat map, Memory and
+Flame (samples). H opens trace history; S opens settings; ? opens help.
 In the viewer, S sets what the next recording includes (C calls, lines,
-bytecode) and what it suppresses; x suppresses the function on the selected
-row. At the prompt, `tracing` shows and changes the same settings.
-Files: trace_recorder.py and trace_viewer.py next to this config.
+bytecode, memory, library stubs, mode), focus, watchpoints, tracepoints,
+stop conditions and suppressions; x suppresses the function on the
+selected row, and i focuses the selected library stub's module.
+At the prompt, `tracing` shows and changes the same settings, and `lens`
+is the session (history, record(), run(), run_script()). F9 opens the
+exception chain and links to a trace when one is attached.
+Files: trace_recorder.py, trace_session.py, trace_store.py,
+trace_sampling.py and trace_viewer.py next to this config.
 
 Editing modes
 -------------
@@ -156,7 +161,9 @@ def _word_motion(buf: Buffer, kind: str, big: bool, count: int) -> None:
         cur = buf.cursor_position
         # When repeating a motion, start past the previous head so that
         # "w w" selects the next word rather than re-selecting the same one.
-        repeating = buf.selection_state is not None and not _state.extend
+        # This applies in both normal and select (extend) mode: in select
+        # mode the previous selection is already there from `v`.
+        repeating = buf.selection_state is not None
         if kind == "b":
             start = cur - 1 if repeating and cur > 0 else cur
             doc = Document(buf.text, start)
@@ -300,10 +307,15 @@ def _install_status_bar() -> None:
             result = _helix_status_fragments(python_input)
         else:
             result = list(original(python_input))
-        if _trace_state.armed:
-            levels = _trace_state.settings.levels()[1:] if _trace_state.settings else ()
+        session = _trace_state.session
+        if session is not None and session.armed:
+            levels = session.settings.levels()[1:] if session.settings else ()
             extra = "".join(f" +{name.split()[0]}" for name in levels)
-            result.append(("class:status-toolbar.input-mode", f" TRACE{extra} "))
+            label = {"sample": "SAMPLE", "both": "TRACE+SAMPLE"}.get(
+                session.settings.mode, "TRACE")
+            if session.mode == "next":
+                label += "-NEXT"
+            result.append(("class:status-toolbar.input-mode", f" {label}{extra} "))
         return result
 
     get_inputmode_fragments._config_original = original
@@ -593,12 +605,79 @@ def _load_sibling(name: str):
 
 
 class _TraceState:
-    armed = False  # F8 toggles; when True each command is recorded
-    tracer = None  # trace_recorder.Tracer, created on install
+    session = None  # trace_session.TraceSession, owning recorder + history
     settings = None  # trace_recorder.TraceSettings, shared with the viewer
+    viewer = None
+    exceptions = None
 
 
 _trace_state = _TraceState()
+
+
+def _trace_for_exception(session, exc):
+    """The most recent trace recorded while `exc` escaped, if any."""
+    if session is None:
+        return None
+    for trace in reversed(session.history):
+        if session.exception_for(trace) is exc:
+            return trace
+    return None
+
+
+async def _debug_loop(session, viewer, exceptions, trace, exception, start="trace"):
+    """Run the trace and exception viewers, following their cross-links.
+
+    TraceViewer may return ("history", another_trace) when the user picks a
+    trace from the history view, or "exception" to open F9.  ExceptionViewer
+    may return "trace" to jump back.  Both run in the caller's terminal.
+    """
+    jump = False
+    jump_name = None
+    jump_line = None
+    while True:
+        if start == "exception":
+            if exception is None:
+                return
+            ev = exceptions.ExceptionViewer(exception, trace=trace)
+            result = await ev.run_async() if hasattr(ev, "run_async") else await ev.app.run_async()
+            if isinstance(result, tuple) and result and result[0] == "trace":
+                jump_name, jump_line = result[1], result[2]
+                jump = False
+            elif result == "trace":
+                jump = True
+                jump_name = jump_line = None
+            else:
+                return
+            if trace is None or session is None:
+                return
+            start = "trace"
+            continue
+        if trace is None:
+            return
+        if session is not None:
+            try:
+                slot = session.history.index(trace)
+            except ValueError:
+                slot = None
+            exception = session.exception_for(trace)
+        else:
+            slot = None
+        v = viewer.TraceViewer(
+            trace, settings=_trace_state.settings, exception=exception,
+            history=session.history if session is not None else None,
+            history_index=slot, jump_to_exception=jump,
+            jump_name=jump_name, jump_line=jump_line,
+        )
+        jump = False
+        jump_name = jump_line = None
+        result = await v.run_async()
+        if isinstance(result, tuple) and result[0] == "history" and session is not None:
+            trace = session.select(result[1])
+            continue
+        if result == "exception" and exception is not None:
+            start = "exception"
+            continue
+        return
 
 
 def _install_tracing(
@@ -609,6 +688,15 @@ def _install_tracing(
     suppress: tuple[str, ...] = (),
     max_events: int = 50_000,
     include_libraries: bool = False,
+    mode: str = "events",
+    memory: bool = False,
+    focus: tuple[str, ...] = (),
+    watchpoints: tuple[str, ...] = (),
+    tracepoints: tuple[str, ...] = (),
+    stop_conditions: tuple[str, ...] = (),
+    history: int = 50,
+    history_dir: str | None = None,
+    library_stubs: bool = False,
 ) -> None:
     """F8 records, F7 views. The keyword arguments are the starting settings;
     change them at the prompt (`tracing`) or in the viewer (S)."""
@@ -631,57 +719,95 @@ def _install_tracing(
 
     recorder = _load_sibling("trace_recorder")
     viewer = _load_sibling("trace_viewer")
-    settings = recorder.TraceSettings(c_calls, lines, bytecode, suppress, max_events)
-    tracer = recorder.Tracer(
-        include_libraries=include_libraries,
-        exclude_files=(os.path.join(_config_dir(), "config.py"),),
-        settings=settings,
+    session_module = _load_sibling("trace_session")
+    store_module = _load_sibling("trace_store")
+    if _trace_state.session is not None:
+        _trace_state.session.close()
+    settings = recorder.TraceSettings(
+        c_calls, lines, bytecode, suppress, max_events,
+        focus=focus, watchpoints=watchpoints, tracepoints=tuple(
+            p if isinstance(p, recorder.TracePoint) else recorder.TracePoint(p)
+            for p in tracepoints),
+        stop_conditions=stop_conditions, mode=mode, memory=memory,
+        include_libraries=include_libraries, library_stubs=library_stubs,
     )
-    _trace_state.tracer = tracer
+    if history_dir is None:
+        history_dir = os.environ.get("PTPYTHON_LENS_HISTORY_DIR")
+        if history_dir is None:
+            history_dir = store_module.default_history_dir()
+        elif history_dir.strip().lower() in ("", "0", "off", "none"):
+            history_dir = None  # in-memory history only
+    session = session_module.TraceSession(
+        settings, history=history, history_dir=history_dir,
+        exclude_files=(os.path.join(_config_dir(), "config.py"),),
+    )
+    _trace_state.session = session
     _trace_state.settings = settings
+    _trace_state.viewer = viewer
+    _trace_state.exceptions = _load_sibling("exception_viewer")
 
     def expose_settings() -> None:
-        # `tracing` at the prompt shows and changes what is recorded.
+        # `tracing` and `lens` at the prompt.  Replacing (not setdefault) also
+        # fixes the references after the config is reloaded.
         namespace = repl.get_globals()
         if namespace.get("tracing") is not settings:
-            namespace.setdefault("tracing", settings)
+            namespace["tracing"] = settings
+        if namespace.get("lens") is not session:
+            namespace["lens"] = session
 
     def should_trace(line: str) -> bool:
         return (
-            _trace_state.armed
+            session.armed
             and line.strip() != ""
             and not line.lstrip().startswith("!")
         )
 
-    def finish() -> None:
-        trace = tracer.stop()
+    def finish(exception: BaseException | None) -> None:
+        trace = session.stop(exception)
         repl.get_globals()["_trace"] = trace
-        note = " (stopped early: too many steps)" if trace.truncated else ""
-        calls = len(trace.nodes)
+        notes = []
+        if trace.truncated:
+            notes.append("truncated")
+        if trace.stop_reason:
+            notes.append(f"stopped: {trace.stop_reason}")
+        if trace.sampling is not None and not trace.events:
+            counted = f"{trace.sampling.count} samples"
+        else:
+            calls = len(trace.nodes)
+            counted = f"{calls} call{'s' if calls != 1 else ''}"
+        note = f" ({', '.join(notes)})" if notes else ""
         print(
-            f"[trace] {calls} call{'s' if calls != 1 else ''} in "
-            f"{viewer.duration(trace.duration_ns)}{note}. Press F7 to explore."
+            f"[trace] {counted} in {viewer.duration(trace.duration_ns)}{note}. "
+            "Press F7 to explore."
         )
 
     def eval(line: str):
         expose_settings()
         if not should_trace(line):
             return original_eval(line)
-        tracer.start(line)
+        session.start(line, from_arm=True)
+        error: BaseException | None = None
         try:
             return original_eval(line)
+        except BaseException as exc:
+            error = exc
+            raise
         finally:
-            finish()
+            finish(error)
 
     async def eval_async(line: str):
         expose_settings()
         if not should_trace(line):
             return await original_eval_async(line)
-        tracer.start(line)
+        session.start(line, from_arm=True)
+        error: BaseException | None = None
         try:
             return await original_eval_async(line)
+        except BaseException as exc:
+            error = exc
+            raise
         finally:
-            finish()
+            finish(error)
 
     # Only PythonRepl has eval(); a bare PythonInput (ptpython used as an
     # input widget) gets the keys but nothing to trace. Always wrap the
@@ -697,19 +823,22 @@ def _install_tracing(
 
     @repl.add_key_binding("f8")
     def _(event):
-        _trace_state.armed = not _trace_state.armed
+        session.cycle_arm()
 
     @repl.add_key_binding("f7")
     def _(event):
-        if tracer.last is None:
+        if session.last is None:
             notify("No trace yet. Press F8, run a command, then F7.")
             return
-        trace = tracer.last
+        trace = session.last
 
         async def show() -> None:
             async with in_terminal():
                 try:
-                    await viewer.TraceViewer(trace, settings=settings).app.run_async()
+                    await _debug_loop(
+                        session, viewer, _trace_state.exceptions,
+                        trace, session.exception_for(trace),
+                    )
                 except Exception as e:  # A viewer bug must not break the REPL.
                     print(f"Trace viewer failed: {type(e).__name__}: {e}")
 
@@ -796,10 +925,20 @@ def _install_exception_explorer(repl) -> None:
         if exc is None:
             run_in_terminal(lambda: print("No exception yet."))
             return
+        session = _trace_state.session
+        trace = _trace_for_exception(session, exc)
+        # F9 does not need tracing, so it also works on Python 3.10/3.11 where
+        # _install_tracing returned early and did not populate these.
+        viewer = _trace_state.viewer or _load_sibling("trace_viewer")
+        exceptions = _trace_state.exceptions or _load_sibling("exception_viewer")
+
         async def show() -> None:
             async with in_terminal():
                 try:
-                    await _load_sibling("exception_viewer").ExceptionViewer(exc).app.run_async()
+                    await _debug_loop(
+                        session, viewer, exceptions,
+                        trace, exc, start="exception",
+                    )
                 except Exception as e:  # A viewer bug must not break the REPL.
                     print(f"Exception explorer failed: {type(e).__name__}: {e}")
 

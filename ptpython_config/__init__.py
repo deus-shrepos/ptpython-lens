@@ -1,0 +1,34 @@
+"""ptpython-lens: graphical debugging and tracing for ptpython.
+
+The interesting entry points are:
+
+    from ptpython_config.trace_session import TraceSession
+    from ptpython_config.trace_recorder import TraceSettings, Tracer
+
+or, at a ptpython prompt installed by install.sh / install.ps1, the ``tracing``
+object and ``lens`` session the configuration exposes.  The CLI entry point is
+``ptlens``.
+"""
+
+__version__ = "0.2.0"
+
+__all__ = [
+    "__version__", "TraceSession", "TraceSettings", "Tracer", "TraceViewer",
+    "ExceptionViewer",
+]
+
+
+def __getattr__(name):
+    if name == "TraceSession":
+        from .trace_session import TraceSession
+        return TraceSession
+    if name in ("TraceSettings", "Tracer"):
+        from . import trace_recorder
+        return getattr(trace_recorder, name)
+    if name == "TraceViewer":
+        from .trace_viewer import TraceViewer
+        return TraceViewer
+    if name == "ExceptionViewer":
+        from .exception_viewer import ExceptionViewer
+        return ExceptionViewer
+    raise AttributeError(name)

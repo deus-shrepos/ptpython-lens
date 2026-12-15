@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
 from collections import Counter
+
+import pytest
 
 from conftest import needs_312
 
@@ -147,4 +151,177 @@ def test_asyncio_run_does_not_leak_monitoring(record):
     record("asyncio.run(gather_two())", user_ns())
     result, trace = record("fib(3)", user_ns())
     assert result == 2 and trace.internal_errors == 0
-    asyncio.set_event_loop_policy(None)
+    if sys.version_info < (3, 14):
+        asyncio.set_event_loop_policy(None)
+
+
+def test_watchpoint_marks_value_changes(record):
+    # Use real user code on a REPL filename so the line/frames are traced.
+    namespace = {"__name__": "__main__"}
+    exec(compile("def watch_me():\n    x = 1\n    x = 2\n    x = 3\n    return x\n",
+                 "<repl-77>", "exec"), namespace)
+    result, trace = record("watch_me()", namespace, lines=True, watchpoints=["x"])
+    assert result == 3
+    marks = [m for e in trace.events for m in e.marks if m.startswith("watch x:")]
+    assert any("1 -> 2" in m for m in marks)
+    assert any("2 -> 3" in m for m in marks)
+    assert trace.watches == ("x",)
+    assert trace.watch_initial["x"] in ("1", "2")
+
+
+def test_safe_expression_cannot_shadow_builtin_calls(recorder):
+    calls = []
+
+    def scope():
+        len = lambda value: calls.append(value)  # deliberate shadow
+        assert callable(len)
+        return recorder.safe_eval("len('abc')", sys._getframe())
+
+    assert scope() == 3
+    assert calls == [], "local len must not be called by a condition"
+    with pytest.raises(ValueError):
+        recorder.compile_condition("eval('1')")
+
+
+def test_watch_does_not_mix_same_named_locals(record):
+    ns = {"__name__": "__main__"}
+    exec(compile(
+        "def f():\n    x = 1\n    return x\n"
+        "def g():\n    x = 2\n    return x\n", "<repl-84>", "exec"), ns)
+    _, trace = record("(f(), g())", ns, lines=True, watchpoints=["x"])
+    marks = [m for e in trace.events for m in e.marks if m.startswith("watch x:")]
+    assert not any("1 -> 2" in m for m in marks)
+    assert trace.internal_errors == 0
+    assert trace.rule_errors >= 0
+
+
+def test_tracepoint_condition_and_action(record, recorder):
+    namespace = {"__name__": "__main__"}
+    exec(compile("def tp(a):\n    return a * 2\n", "<repl-78>", "exec"), namespace)
+    _, trace = record("tp(3)", namespace, tracepoints=[recorder.TracePoint("tp", "mark", "a == 3")])
+    assert any("point tp if a == 3" in m for e in trace.events for m in e.marks)
+
+
+def test_tracepoint_pause_handler(recorder):
+    ns = {"__name__": "__main__"}
+    exec(compile("def tp(a):\n    return a * 2\n", "<repl-83>", "exec"), ns)
+    frames = []
+    settings = recorder.TraceSettings(tracepoints=[
+        recorder.TracePoint("tp", "pause", "a == 2")])
+    tracer = recorder.Tracer(settings=settings, pause_handler=frames.append)
+    tracer.start("tp(2)")
+    eval(compile("tp(2)", "<repl-83>", "eval"), ns)
+    trace = tracer.stop()
+    assert frames and frames[0].f_code.co_name == "tp"
+    assert any("point tp if a == 2" in mark for e in trace.events for mark in e.marks)
+
+
+def test_stop_condition_ends_recording(record):
+    namespace = {"__name__": "__main__"}
+    exec(compile("def count():\n    total = 0\n    for i in range(10):\n"
+                 "        total += i\n    return total\n", "<repl-79>", "exec"), namespace)
+    result, trace = record("count()", namespace, lines=True, stop_conditions=["i == 3"])
+    assert result == 45, "stopping the recorder must not stop the code"
+    assert trace.stop_reason == "condition: i == 3"
+    assert trace.events and trace.events[-1].lines[-1] >= 1
+
+
+def test_safe_expression_validation(recorder):
+    st = recorder.TraceSettings(watchpoints=["len(queue) == 0", "task.state"])
+    assert len(st.watchpoints) == 2
+    with pytest.raises(ValueError):
+        st.add_watch("__import__('os').system('echo nope')")
+    with pytest.raises(ValueError):
+        st.stop_when("(lambda: 1)()")
+    with pytest.raises(ValueError):
+        recorder.compile_condition("x.__class__")
+
+
+def test_threads_are_recorded(record):
+    namespace = {"__name__": "__main__"}
+    exec(compile(
+        "import threading\n"
+        "def worker():\n"
+        "    x = 0\n"
+        "    for i in range(3):\n"
+        "        x += i\n"
+        "    return x\n"
+        "def run():\n"
+        "    threads = [threading.Thread(target=worker, name=f'w{i}') for i in range(2)]\n"
+        "    for t in threads: t.start()\n"
+        "    for t in threads: t.join()\n"
+        "    return 1\n", "<repl-80>", "exec"), namespace)
+    result, trace = record("run()", namespace, lines=True)
+    assert result == 1
+    worker_threads = {n.thread for n in trace.nodes if n.name == "worker"}
+    assert len(worker_threads) >= 2
+    assert len(trace.threads) >= 3
+    assert all("Thread" in label or "#" in label for label in trace.threads)
+
+
+def test_focus_traces_a_library_module(record):
+    # json is imported in the caller's namespace for the evaluation.
+    ns = {"__name__": "__main__", "json": json}
+    result, trace = record("json.loads('{\"a\": [1, 2]}')", ns, focus=["json"])
+    assert result == {"a": [1, 2]}
+    names = {n.name for n in trace.nodes}
+    assert "loads" in names and "JSONDecoder.decode" in names
+    assert any(n.filename.endswith(("json/__init__.py", "json\\__init__.py")) for n in trace.nodes)
+
+
+def test_memory_report(record):
+    result, trace = record("bytearray(100_000)", {"__name__": "__main__"}, memory=True)
+    assert len(result) == 100_000
+    assert trace.memory is not None
+    assert trace.memory.stats
+    assert any(stat.size > 0 for stat in trace.memory.stats)
+
+
+def test_wait_for_edge_between_asyncio_tasks(record, viewer):
+    namespace = {"__name__": "__main__"}
+    exec(compile(
+        "import asyncio\n"
+        "async def worker():\n"
+        "    await asyncio.sleep(0.02)\n"
+        "    return 1\n"
+        "async def main():\n"
+        "    t = asyncio.create_task(worker(), name='child')\n"
+        "    await t\n"
+        "    return await t\n", "<repl-81>", "exec"), namespace)
+    _, trace = record("asyncio.run(main())", namespace, lines=True)
+    edges = {(st.name, st.waiting_on_task) for e in trace.events if e.tasks for st in e.tasks}
+    assert any(name and target == "child" for name, target in edges)
+    causality = viewer.build_causality(trace)
+    assert causality.edges and causality.chain
+
+
+def test_library_stubs_are_call_boundaries(record):
+    ns = {"__name__": "__main__", "json": json}
+    _, trace = record("json.loads('{\"a\": 1}')", ns, library_stubs=True, lines=True, bytecode=True)
+    stubs = [n for n in trace.nodes if n.stub]
+    assert {n.name for n in stubs} >= {"loads", "JSONDecoder.decode"}
+    stub_ids = {n.id for n in stubs}
+    assert all(e.kind in ("call", "return") for e in trace.events if e.node in stub_ids)
+    assert all(not e.locals for e in trace.events if e.node in stub_ids)
+    assert not any("json" in n.filename and not n.stub for n in trace.nodes)
+
+
+def test_include_libraries_setting(record):
+    ns = {"__name__": "__main__", "json": json}
+    _, trace = record("json.loads('{\"a\": 1}')", ns, include_libraries=True)
+    assert any(n.name == "loads" for n in trace.nodes)
+
+
+def test_memory_is_attributed_to_tasks(record):
+    _, trace = record("asyncio.run(gather_two())", user_ns(), memory=True)
+    assert trace.memory is not None and trace.memory.by_task
+    assert any("fetch" in name or "Task" in name for name in trace.memory.by_task)
+
+
+def test_full_value_kept_for_pager(record):
+    namespace = {"__name__": "__main__"}
+    exec(compile("def big():\n    return 'x' * 3000\n", "<repl-82>", "exec"), namespace)
+    _, trace = record("big()", namespace)
+    ret = [e for e in trace.events if e.kind == "return" and trace.nodes[e.node].name == "big"][0]
+    assert len(ret.value) < 200
+    assert len(ret.full) > 1000

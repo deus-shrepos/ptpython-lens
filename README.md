@@ -1,36 +1,66 @@
 # ptpython-lens
 
-A [ptpython](https://github.com/prompt-toolkit/ptpython) configuration that adds three things to the REPL:
+A [ptpython](https://github.com/prompt-toolkit/ptpython) configuration that turns the REPL into a small graphical debugger:
 
 - **Helix editing mode**, next to ptpython's Vi and Emacs modes.
 - **An exception explorer (F9)** for the last error: the exception chain, each frame's source and its local variables.
-- **A trace viewer (F8 to record, F7 to view)** that records what a command did and shows it as a summary, a call tree, a step-by-step replay, a sequence diagram between objects and tasks, the attribute history of your objects, an asyncio task timeline, and a profile.
+- **A trace viewer (F7)** for recorded commands: summary, call tree, step replay, flow diagram, object history, task timeline with wait-for edges, profile, source heat map, memory and sampled flame graph.
+- **Trace history, save/load, HTML/Markdown export and before/after diffs.**
+- **Watchpoints, conditional tracepoints and stop conditions** for narrowing a recording to the interesting moment.
+- **A programmatic API, `ptlens` command line and pytest plugin** that use the same recorder outside the REPL.
 
 It was written for reading coroutine runtimes, such as a hand-written kernel with traps, a ready queue and a sleep heap, and asyncio code, but it works on any Python you type at the prompt.
 
 ## Requirements
 
 - ptpython 3.x with prompt_toolkit 3.x. Tested with ptpython 3.0.32 and prompt_toolkit 3.0.53.
-- Python 3.12 or newer for the trace viewer, which records with `sys.monitoring`. Helix mode and the exception explorer are written for 3.10 and newer, but have only been run on 3.13. On a Python older than 3.12, F7 and F8 print a message instead.
-- Linux, macOS or WSL. `install.sh` needs bash.
+- Python 3.12 or newer for event tracing (it uses `sys.monitoring`). Helix mode and the exception explorer work on older Pythons, but the F7/F8 and CLI tracing paths need 3.12+.
+- Linux, macOS, WSL or native Windows. Both installers are included.
+- Pygments is optional: with it, source panes are syntax highlighted; without it they are plain text.
 
 ## Install
+
+### Configuration only
 
 ```sh
 git clone https://github.com/<you>/ptpython-lens.git
 cd ptpython-lens
-./install.sh
+./install.sh                 # symlink into ~/.config/ptpython
+./install.sh --copy          # copy instead
 ```
 
-`install.sh` symlinks the files in `ptpython_config/` into `~/.config/ptpython` (or `$XDG_CONFIG_HOME/ptpython`), so a `git pull` updates the REPL. Any file it would replace is renamed to `<name>.bak-<timestamp>` first. Use `./install.sh --copy` to copy the files instead of linking them.
+On Windows use PowerShell:
 
-`config.py` also holds ordinary ptpython settings (completion, colour scheme, pager). Edit the `configure()` function at the bottom to change them.
+```powershell
+.\install.ps1                # copy into %LOCALAPPDATA%\prompt_toolkit\ptpython
+.\install.ps1 -Dest C:\path\to\ptpython-config
+.\install.ps1 -Link          # symbolic links (Developer Mode or elevated shell)
+```
+
+`install.ps1` honours `PTPYTHON_CONFIG_HOME`, the same variable ptpython itself uses. Existing files are renamed to `<name>.bak-<timestamp>` first.
+
+### CLI and pytest plugin
+
+Installing the package also creates the `ptlens` command and registers the pytest plugin:
+
+```sh
+python -m pip install -e .        # from a checkout
+```
+
+The configuration-only installs above do not install console entry points; they only copy the files ptpython loads.
+
+`config.py` also holds ordinary ptpython settings. Edit `configure()` at the bottom to change them. Trace files are saved to:
+
+- Linux/macOS: `~/.local/share/ptpython-lens/traces` (or `$XDG_DATA_HOME/ptpython-lens/traces`)
+- Windows: `%LOCALAPPDATA%\ptpython-lens\traces`
+
+Set `PTPYTHON_LENS_HISTORY_DIR` to another directory, or to `0` to keep only in-memory history.
 
 ## Editing modes
 
-F4 cycles Emacs, Vi and Helix, and the F2 options menu lists all three. Helix is the default; change the `set_editing_mode(repl, "Helix")` line in `configure()` to start in another mode.
+F4 cycles Emacs, Vi and Helix, and the F2 options menu lists all three. Helix is the default; change `set_editing_mode(repl, "Helix")` in `configure()` to start in another mode.
 
-Helix mode selects first and then acts on the selection. It is built on ptpython's vi mode, so insert mode is vi's insert mode and keys Helix mode does not define fall through to vi.
+Helix mode selects first and then acts on the selection. Built on ptpython's vi mode, it uses vi's insert mode and falls through to vi for keys it does not define.
 
 | Keys | Action |
 | --- | --- |
@@ -54,106 +84,279 @@ There are no multiple cursors, and the `m`, `space`, `t` and `f` menus are not i
 
 ptpython compiles every command under the name `<stdin>`, so tracebacks cannot show the source of a function you defined in an earlier command. This config compiles each command as `<repl-N>` and registers its text with `linecache`. Tracebacks, `pdb.pm()`, the exception explorer and the trace viewer can then show those lines.
 
+## F8, F7 and F9 at a glance
+
+- **F8** cycles `off → record the next command → record every command → off`. The status bar shows `TRACE` / `SAMPLE` / `TRACE+SAMPLE` plus recording levels, with a `-NEXT` suffix while the next command is armed. A “next” recording disarms itself after the command, even if it raised. A programmatic `tracing.record()`/`session.run()` call does not consume a pending arm.
+- **F7** opens the last trace. An exception raised by a traced command is attached to that trace and stays in history.
+- **F9** opens the last exception. If the exception happened in a traced command, F9 shows `TRACE available (t)`; **t** opens the viewer at the selected frame's step. In the trace viewer, **Ctrl-E** goes back to the exception chain.
+- The last trace is also available at the prompt as `_trace`; the session is `lens`, and the shared settings object is `tracing`.
+
 ## Exception explorer (F9)
 
 F9 opens the most recent exception. The left side shows the exception, one line on where it was raised and how it is chained, a table of the chain (causes, exceptions raised while handling another, ExceptionGroup members) and the traceback. The right side shows the source around the selected frame's line and its local variables with their types.
 
-`j`/`k` move along the traceback, `n`/`p` switch between exceptions in the chain, and `q` closes it. It needs no recording, because a traceback keeps every frame and its variables alive.
+`j`/`k` move along the traceback, `n`/`p` switch between exceptions in the chain, and `q` closes it. It needs no recording, because a traceback keeps every frame and its variables alive. `t` is available when the exception has an attached trace and jumps to the selected frame's recorded step.
 
 ## Trace viewer
 
-Press F8 to turn recording on. The status bar shows `TRACE`, and every command you run is recorded until you press F8 again. After each recorded command ptpython prints a line such as `[trace] 24 calls in 4.50 ms. Press F7 to explore.` The last trace is also available at the prompt as `_trace`.
+`Tab` or the number keys switch views. `?` shows a glossary, `S` opens the settings, and `q` closes it. The history list is **H**.
 
-F7 opens the viewer. `Tab` or `1` to `7` switch views, `?` shows a glossary, `S` opens the settings, and `q` closes it.
+| Key | View | What it shows |
+| --- | --- | --- |
+| 1 | Summary | The result, tasks, elapsed time, where time went, errors and where they were caught, wait graph, marks and bookmarks, and an outline. |
+| 2 | Tree | Every call under its caller, with total and self time, a bar for its share of the run, its arguments and its outcome. |
+| 3 | Steps | Every recorded step in order: time, gap since the previous step (slow gaps highlighted), event, thread/task, function and value. The side pane shows source (highlighted), bytecode, stack, locals (changed values marked), tasks and marks. |
+| 4 | Flow | A sequence diagram: one lifeline per object and per task (or per coroutine with `e`), arrows for calls, returns, yields and resumes, turn separators for the scheduler, and `◆` where attributes changed. |
+| 5 | Objects | Each object of your own classes: creator, holders, and each attribute's history with the step and statement of every change. |
+| 6 | Timeline | One lane per task and per thread: run/wait spans, thread name in multi-thread traces, awaited objects, wait-for edges, overlap and critical wait chain. |
+| 7 | Profile | Self time, total time and call count per function, including C functions when C calls are recorded, sortable with `s`. |
+| 8 | Source | Whole-file heat map: hit count, time and marks per line, syntax highlighted; Enter opens the first step on that line. |
+| 9 | Memory | Net allocations by line from `tracemalloc`, with peak, block count and approximate change per task/thread. |
+| 0 | Flame | Text flame graph from the low-overhead sampling profiler. Requires `sample` or `both` recording mode. |
 
-| View | What it shows |
+### Viewer keys that apply everywhere
+
+| Keys | Action |
 | --- | --- |
-| 1 Summary | The result, which tasks ran concurrently, where the time went, which exceptions were raised and where they were caught, and an outline of the calls. |
-| 2 Tree | Every call under its caller, with total and self time, a bar for its share of the run, its arguments and its outcome. |
-| 3 Steps | Every recorded step in order: time, gap since the previous step (slow gaps highlighted), event, task, function and value. The side pane shows the source, the current line's bytecode, the stack, the locals (changed values marked with `*`) and the asyncio tasks. |
-| 4 Flow | A sequence diagram: one lifeline per object and per task, arrows for calls, returns, yields and resumes, a separator for each turn of the scheduler, and a `◆` where an object's attributes changed. |
-| 5 Objects | Each object of your own classes: who created it, where it was held, and each attribute's history as a sequence of values, with the step, method and statement of every change. |
-| 6 Timeline | One row per asyncio task across the run: when it ran and when it waited, and on what. |
-| 7 Profile | Self time, total time and call count per function, including C functions when C calls are recorded. |
+| `j`/`k` (`↑`/`↓`, mouse wheel) | move in the current list; use `g`/`G` for top/bottom, Ctrl-D/Ctrl-U for half pages |
+| `/` | filter; uses a regular expression when valid, otherwise plain text |
+| `Esc` | clear filter, close overlay, or leave the viewer |
+| `x` | suppress the selected function (Tree, Steps, Flow, Profile), hidden now and skipped on the next recording |
+| `.` / `,` | in Steps and Flow, cycle the event-kind filter forward/back |
+| `m` | show only marked/bookmarked steps (works in Steps, Flow and Tree) |
+| `B` | bookmark the selected step (lowercase `b` remains the bytecode toggle in Steps/Flow) |
+| `a` | attach a note to the selected step |
+| `v` | open the selected value in a horizontally-wrapped pager; `y` or `c` inside it copies via the terminal clipboard (OSC 52) |
+| `:` | jump to a 1-based step, a percentage (`50%`) or an elapsed time (`1.5s`, `12ms`) |
+| `H` | open the trace history; Enter selects a trace |
+| `W` / `J` | write an HTML report (with the walkthrough) / a JSON trace; prompts for a path |
+| `Ctrl-E` | open the exception chain when this trace is attached to an exception |
+| `S` | settings for the next recording |
+| `q` | close the viewer |
 
-### Names in Flow and Objects
+The **settings panel** (`S`) edits the next recording while you are looking at the last one:
 
-An object whose class has one instance is shown by its type, such as `Kernel`. Several instances are told apart by an identifying attribute such as `tid`, `id` or `name` (`Task(tid=1)`), and otherwise by number (`Task 2`).
+- `c` / `l` / `b` / `m` / `u`: C calls, statements, bytecode, memory, library stubs.
+- `p`: recording mode `events → both → sample`.
+- `i` focus a library module/package; `w` add a watch expression; `t` add a tracepoint; `o` add a stop condition; `a` add a suppression.
+- `j`/`k` and `d` select and delete entries.
 
-In Flow, every coroutine in an await chain shares the lifeline of the task it belongs to. The lifeline is named after the coroutine and the object that holds it (`main · Task(tid=1)`), or after the asyncio task name (`fetch · fetch-1`). A trap yielded through several coroutines is drawn as one arrow, with the chain written in the message. Press `e` to give every coroutine its own lifeline again. Rows that rarely matter (`return None`, `__init__` returns, repeated chain hops) are hidden; `r` shows them.
+## Trace history, save/load, export and diff
 
-The object that holds a task's coroutine is found by matching its attribute values against the coroutine's name, in order of appearance. That is correct for the usual `Task(coro)` design, but two tasks running the same coroutine function can be paired with the wrong objects.
-
-### What to record
-
-By default a recording has calls, returns, yields, resumes and exceptions. Three more levels can be turned on in the viewer's settings (`S`, then `c`, `l` or `b`) or at the prompt through the `tracing` object:
-
-```python
->>> tracing
-tracing: records calls; suppresses nothing
->>> tracing.c_calls = True    # calls into C code, such as deque.append and coroutine.send, with their duration
->>> tracing.lines = True      # every statement, with locals; attribute changes are tied to the exact statement
->>> tracing.bytecode = True   # every bytecode instruction (very detailed and slow)
-```
-
-The settings apply to the next recording. In Steps and Flow, `c`, `s` and `b` show or hide C calls, statements and bytecode.
-
-### Suppressing calls
-
-Press `x` on a row in Tree, Steps, Flow or Profile to suppress that function. Its calls, and everything they call, disappear from the current trace, and later recordings in the same session skip them. The code still runs.
-
-In the settings panel (`S`), `a` adds a pattern and `d` removes one. A pattern is either a function's qualified name, with `*` wildcards (`Kernel.handle`, `TinyLoop.event`, `*.event`, `Kernel.*`), or a statement's location (`tinyloop.py:42`, `<repl-3>:5`), which suppresses the calls made on that line. The same works at the prompt with `tracing.add("Kernel.handle")` and `tracing.remove(...)`. The Summary page reports how many calls each pattern skipped.
-
-Patterns to apply from the start go in `config.py`:
+Every recorded command is kept in a bounded in-memory history (50 traces by default) and saved as a versioned JSON file. Viewer display labels are kept out of the stored trace because the viewer works on a copy; bookmarks and notes are copied back so they survive in history and in exports.
 
 ```python
-_install_tracing(repl, c_calls=False, lines=False, bytecode=False, suppress=("TinyLoop.event",))
+>>> lens.history                    # newest last
+>>> lens.previous_trace()
+>>> lens.select(lens.history[-2])
 ```
 
-### Limits
+From the viewer, **H** opens the history; Enter switches to that trace. Markdown and HTML exports include bookmarked steps and notes as a Walkthrough section.
 
-- Only code outside the standard library and site-packages is recorded, so library code shows up only as the time spent in it.
-- Only the thread that ran the command is recorded.
-- Recording slows the traced code down: about 10 microseconds per recorded event. Tight loops in your own code run hundreds of times slower. Compare times within a trace, not with untraced runs.
-- A trace stops after 50,000 events and is marked as truncated. Bytecode recording reaches that quickly.
+```sh
+ptlens run script.py --lines --html report.html --md report.md
+ptlens view saved.json
+ptlens export saved.json --html report.html --label "after the fix"
+ptlens diff before.json after.json
+ptlens history
+```
+
+The diff compares function identities (file, line, qualname), call counts and total time, new/removed exceptions, marks, tasks and stop reasons. It is a structural diff, not a textual source diff.
+
+Saved traces do not contain code objects, so bytecode instructions in the source pane are available immediately after recording but not after reloading a trace.
+
+## Watchpoints, tracepoints and stop conditions
+
+These are restricted expressions evaluated in the current frame at every recorded step (except bytecode instructions for most rules). They may use names, attributes, subscripts, literals, boolean/arithmetic/comparison expressions and a whitelist of builtin calls (`len`, `str`, `min`, `max`, `sum`, `any`, `all`, ...); arbitrary calls, lambdas, keyword arguments, dunder attributes and the key function of `sorted`/`min`/`max` are rejected. The whitelist cannot be shadowed by a local variable of the same name. This is not a sandbox: attribute access, subscripts, comparisons and those builtins can still run user-defined methods (`__getattr__`, `__eq__`, `__len__`, `__iter__`, ...), so watch expressions are for inspecting your own code, not hostile objects.
+
+At the prompt:
+
+```python
+>>> tracing.add_watch("task.state")
+>>> tracing.add_watch("len(queue) == 0")
+>>> tracing.tracepoint("Kernel.spawn", "task.tid > 3", action="mark")
+>>> tracing.tracepoint("tinyloop.py:42", action="log")
+>>> tracing.tracepoint("Kernel.spawn", "task.tid > 3", action="pause")
+>>> tracing.stop_when("task.state == 'done'")
+>>> tracing.remove_watch("task.state")
+>>> tracing.clear_stop_conditions()
+```
+
+- **Watchpoints** mark a step when the expression's rendered value changes. The initial value and every transition are shown in Steps and Flow.
+- **Tracepoints** mark (`mark`), annotate (`log`), end the recording (`stop`) or enter `pdb` at the frame (`pause`) at a function entry (qualified-name pattern, wildcards allowed) or at a line (`file.py:42` or `<repl-3>:5`). A condition makes them conditional. The pause action only enters `pdb` when a real terminal is attached; without a TTY it does nothing. `pause_handler` can be replaced on a `Tracer` for a custom front end.
+- **Stop conditions** end the recording at the first step where the expression is true. The traced program keeps running; only recording stops. The Summary reports the reason.
+
+The recorder deliberately never lets a malformed condition break the traced program; runtime expression errors (usually a watch such as `task.state` evaluated in a frame with no `task`) are counted in `trace.rule_errors`, not as tracer failures. A watch expression in two different functions tracks the two variables separately.
+
+The settings panel can add the same watchpoints, focus entries, tracepoints, stop conditions and suppressions interactively.
+
+## Suppressing and focusing calls
+
+Suppression works as before. Press `x` on a row in Tree, Steps, Flow or Profile, or use settings `a`, to hide that function and everything it calls. Suppressed code still runs. In the settings panel `d` removes entries. Patterns are function qualified names with `*` wildcards (`Kernel.handle`, `TinyLoop.event`, `*.event`, `Kernel.*`) or statement locations (`tinyloop.py:42`, `<repl-3>:5`).
+
+**Focus** is the opposite: by default standard-library and site-packages code is opaque (its time is charged to your caller). Add modules/packages that should be recorded as well:
+
+```python
+>>> tracing.focus_on("asyncio")
+>>> tracing.focus_on("json")
+>>> tracing.unfocus("asyncio")
+```
+
+or use `i` in the settings panel. Focus patterns can also be filename globs. Focused library code is recorded normally, while unfocused libraries remain opaque. The config argument `_install_tracing(..., focus=("asyncio",))` sets starting focus patterns; `include_libraries=True` records every library.
+
+To find a library call you want to inspect, enable **library stubs** (`tracing.library_stubs = True`, settings `u`, or `_install_tracing(..., library_stubs=True)`). The next recording then contains a call/return outline for library code without its lines or locals. Select a stub in Tree, Steps, Flow, Profile or Source and press `i`: the viewer adds that module/package to `focus`, and the next recording traces it fully. This is the “step into this call” workflow.
+
+## Sampling, memory, threads and asyncio causality
+
+### Low-overhead sampling
+
+The event recorder is a microscope: about 5–10 microseconds per recorded event and a cap of 50,000 events. For long runs choose another mode:
+
+```python
+>>> tracing.mode = "sample"     # only sample stacks, no event tracing
+>>> tracing.mode = "both"       # event trace plus stack samples
+>>> tracing.sample_interval_ms = 5.0
+```
+
+`sample` has much lower overhead and is intended for long runs or quick profiling. A background thread samples the Python stacks every interval (Windows timer resolution and the GIL can make the effective interval larger). Short commands may capture no samples; use `events`/`both` for those. Sampling records only the thread that started the recording.
+
+- The **Flame** view (`0`) draws an inclusive sampled flame tree, with siblings ordered by sample count.
+- The Summary shows sampled functions after a sample-only run.
+- `ptlens profile script.py --speedscope out.json` writes speedscope format for speedscope.app; `tracing` sessions can export it too.
+
+### Memory
+
+```python
+>>> tracing.memory = True
+>>> tracing.c_calls = True
+```
+
+With memory recording on, the recorder takes a `tracemalloc` snapshot before and after the command. The **Memory** view (`9`) shows net bytes and block count per source line, plus peak and approximate net change while each task (or the main thread) held control. It is net growth, not allocation volume, and the per-task figures are sampled at outermost suspensions. Memory is captured by the event tracer; in `sample`-only mode there is no Memory view data, so use `events` or `both`.
+
+### Threads
+
+The event recorder now records all threads that run while the recorder is active, not just the command thread. Each Node and Event has a thread label, the Timeline (`6`) shows a thread column when more than one thread appears, and viewer overlays show both task and thread. When C calls are recorded (and for library stubs/focused libraries), the Timeline also identifies **observed blocking calls**: a long `lock.acquire`, `Queue.get`, `Thread.join`, `sleep` or similar interval that spans events on another thread is shown as “this thread was blocked while that thread ran”. This is timestamp-based observation, not lock instrumentation; it cannot attribute every wake-up or every library-internal wait.
+
+### Asyncio wait-for graph and critical chain
+
+Task snapshots already record what each task is waiting on. When an asyncio task is directly awaiting another Task, the recorder follows the task's internal future waiter to record the awaited task's name. The viewer uses that to draw **A → B** wait-for edges, the longest observed wait chain, and the tasks that overlapped a lane's lifetime in the Timeline details. Indirect waits (`gather`, `wait_for`, futures) are usually shown as futures, and the chain is a chain of waiting, not a claim about CPU scheduling. The Summary and Timeline list the edges.
+
+### Library names and object identity
+
+Tasks are named after their coroutine and the object holding it (`main · Task(tid=1)`), or their asyncio task name (`fetch · fetch-1`). An object whose class has one instance is shown by its type; several are told apart by an identifying attribute. The heuristic that pairs a task's coroutine with a holding object still matches attribute values in order of appearance, so two tasks running the same coroutine function can be paired with the wrong holder. The wait-for graph uses the real Task objects where asyncio exposes them.
+
+## Programmatic API
+
+Inside ptpython the config exposes `tracing` and `lens`. The same classes work from ordinary Python:
+
+```python
+from ptpython_config import TraceSession
+from ptpython_config.trace_recorder import TraceSettings
+
+settings = TraceSettings(lines=True, memory=True, watchpoints=["task.state"])
+session = TraceSession(settings, history=20, autosave=False)
+
+with settings.record("solve") as rec:      # context blocks get line events
+    value = solve(data)
+
+result, trace = session.run(worker, 3)     # record one callable
+namespace, trace = session.run_script("script.py")
+```
+
+`TraceSettings.record(label)` is a shortcut for `session.record(label)` on the attached session. It is a context manager; the handle has a `.trace` attribute after the block exits. Context blocks force line events so statements in the already-running frame are visible; this does not change the `lines` setting for future runs.
+
+Other useful settings: `.c_calls`, `.lines`, `.bytecode`, `.memory`, `.mode` (`"events"`, `"sample"`, `"both"`), `.max_events`, `.focus`, `.watchpoints`, `.tracepoints`, `.stop_conditions`, `.suppress`, `.include_libraries`, `.library_stubs`, plus `.add`, `.add_watch`, `.tracepoint`, `.focus_on`, `.stop_when` and their removal methods.
+
+The session exposes `.mode` (`off`/`next`/`on`), `.cycle_arm()`, `.start()`, `.stop()`, `.history`, `.last`, `.last_exception`, `.previous_trace()`, `.next_trace()`, `.select()`, `.store`, `.record()`, `.run()` and `.run_script()`. `session.close()` releases the recorder.
+
+The `ptlens` command can record scripts with the same options:
+
+```sh
+ptlens run examples/tinykernel.py --lines --watch task.state --focus asyncio
+ptlens profile long_job.py --speedscope profile.json --html profile.html
+ptlens view trace.json
+ptlens export trace.json --html report.html
+ptlens diff before.json after.json
+```
+
+## pytest plugin
+
+With the package installed, enable tracing for a test run:
+
+```sh
+pytest --ptlens-dir=traces
+```
+
+By default only failing tests are written as `traces/<test-name>.json`; the report gains a `ptlens` section with the path. Options:
+
+- `--ptlens-all` save passing tests too.
+- `--ptlens-lines` record statements.
+- `--ptlens-sample` use sampling mode instead of event tracing.
+
+The hook records `pytest_runtest_call` with a two-trace history and no autosave; it does not alter pass/fail results. On Python 3.10/3.11 the option warns and tracing is disabled, so the test run itself is unaffected.
+
+## Limits
+
+- Only code outside the standard library and site-packages is recorded by default. Focus a module/package or pass `include_libraries=True` to change that. Unknown library calls still appear only as time spent in them (or as C calls when `c_calls` is on).
+- All threads are recorded for event tracing; sampling records the thread that started the recording. Cross-thread blocking is inferred from timestamps when C calls or library stubs are available; lock/queue ownership and wake-up edges are not instrumented.
+- Recording slows the traced code down, about 5–10 microseconds per recorded event. Tight loops in your own code run hundreds of times slower. Compare times within a trace, not with untraced runs.
+- A trace stops after 50,000 events (configurable) and is marked as truncated. Bytecode recording reaches that quickly.
 - An object's attributes are compared at each step while it is `self` or a local variable of traced code on the stack. A value overwritten twice between two steps shows only its last value.
-- Values are shown with `reprlib`, so long ones are cut short. `repr()` runs your `__repr__` methods; recording pauses while it does.
-- For C calls, Python reports only the receiver or the first argument, so `deque.append on deque([...])` shows the deque, not the item appended.
-- Top-level `await` needs `ptpython --asyncio`. That is a ptpython limit; in plain mode, use `asyncio.run(...)`.
+- Normal values are shown with `reprlib` (short); a larger representation is kept for the value pager (`v`), capped at 20,000 characters. `repr()` runs your `__repr__` methods; recording pauses while it does. Saved traces store only the recorded strings, not live objects.
+- For C calls, Python reports only the receiver or the first argument, so `deque.append on deque([...])` shows the deque, not the appended item.
+- Top-level `await` needs `ptpython --asyncio`; in plain mode use `asyncio.run(...)`.
+- Stop conditions stop recording, not the traced program. A tracepoint with action `pause` calls the configured pause handler (`pdb` by default in a TTY); it is synchronous and blocks the traced program while `pdb` is at the prompt.
+- Wait-for edges are direct asyncio Task waits visible through the task's future waiter; `gather`, `wait_for`, shields and arbitrary futures may appear as opaque futures. The critical chain is a sampled wait chain, not a scheduler analysis.
+- Sampling mode can miss short commands, and its effective interval on Windows is limited by timer resolution and GIL scheduling. Memory recording is performed by the event tracer, not in sample-only mode.
+- Saved traces do not preserve code objects, so bytecode details are unavailable after reload.
 
 ## Example
 
-`examples/tinykernel.py` is a small kernel built from `types.coroutine` traps, a ready deque, a sleep heap and spawn/join. To try the viewer on it:
+`examples/tinykernel.py` is a small kernel built from `types.coroutine` traps, a ready deque, a sleep heap and spawn/join.
 
 ```python
 >>> import sys; sys.path.insert(0, "examples")
 >>> from tinykernel import Kernel, main
-# press F8
+>>> tracing.add_watch("task.state")      # optional
+# press F8 (record next command)
 >>> Kernel().run(main())
 [trace] 24 calls in 4.50 ms. Press F7 to explore.
 30
-# press F7, then 4 for Flow or 5 for Objects
+# press F7, then 4 for Flow, 5 for Objects, or 8 for the source heat map
+```
+
+For sampling on a longer job:
+
+```sh
+ptlens profile long_job.py --speedscope profile.json
 ```
 
 ## Tests
 
 ```sh
-pip install pytest
 python -m pytest
 ```
 
-The tests load the config into a headless ptpython, type Helix keys, record traces of the example kernel and of asyncio code at each recording level, check suppression and object tracking, and render every view of the trace viewer.
+The suite loads the config and its modules without installing ptpython-lens, types Helix keys, records the example kernel and asyncio code at every level, checks suppression/focus/watches/stop conditions/threads/memory/sampling, round-trips and diffs traces, renders every view, tests the exception-to-trace link, and runs a nested pytest against the plugin. It needs Python 3.12+ for the tracing tests.
 
 ## Layout
 
 ```
 ptpython_config/
-  config.py            ptpython settings, Helix mode, F4/F8/F7/F9 keys, <repl-N> source registration
-  trace_recorder.py    the recorder (sys.monitoring), TraceSettings and suppression
-  trace_viewer.py      the F7 viewer
-  exception_viewer.py  the F9 explorer
-  pretty.py            wording shared by the viewers: names, durations, glossary
+  config.py             ptpython settings, Helix, F4/F8/F7/F9 keys, <repl-N> source
+  trace_recorder.py     recorder (sys.monitoring), TraceSettings, watches/points/stop
+  trace_session.py      history, APIs, F8 arm modes, sampling orchestration
+  trace_sampling.py     low-overhead stack sampler, flame data, speedscope
+  trace_store.py        JSON codec, history store, HTML/Markdown export, diff
+  trace_viewer.py       F7 viewer, all ten views and overlays
+  trace_source.py       shared Pygments highlighting
+  exception_viewer.py   F9 explorer and trace cross-link
+  pretty.py             shared wording and glossary
+  trace_cli.py          ptlens command
+  pytest_plugin.py      pytest integration
+  __init__.py           package/API surface
 examples/tinykernel.py
-tests/
 install.sh
+install.ps1
+tests/
 ```
