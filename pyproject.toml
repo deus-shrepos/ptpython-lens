@@ -1,0 +1,13 @@
+[project]
+name = "ptpython-lens"
+version = "0.1.0"
+description = "A ptpython config: Helix editing mode, an exception explorer, and a trace viewer for calls, coroutines and objects."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["ptpython>=3.0", "prompt_toolkit>=3.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyflakes"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
