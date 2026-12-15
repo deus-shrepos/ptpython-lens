@@ -13,7 +13,8 @@ F8 cycles off -> record the next command -> record every command -> off.
 F7 opens the last trace (Python 3.12+), with views: Summary, Tree, Steps,
 Flow, Objects, Timeline, Profile, Source heat map, Memory, Flame
 (samples), OS (audit/syscalls, key !) and C stacks (perf native stacks,
-key @). H opens trace history; S opens settings; ? opens help.
+key @). H opens trace history; S opens settings; V chooses a view; ? opens
+the scrollable guide.
 `tracing.audit = True` records OS-facing audit events;
 `tracing.c_stacks = True` samples CPython/native C stacks with perf on
 Linux/WSL; `lens.attach_strace(path)` and `lens.attach_cstacks(path)`
@@ -840,7 +841,20 @@ def _install_tracing(
 
     @repl.add_key_binding("f8")
     def _(event):
-        session.cycle_arm()
+        mode = session.cycle_arm()
+        if mode == "next":
+            message = "Tracing the next command — run it, then press F7."
+        elif mode == "on":
+            message = "Tracing every command — F8 again to turn it off; F7 opens the last trace."
+        else:
+            message = "Tracing off."
+        # Headless tests and bare PythonInput have no running application;
+        # their F8 binding is deliberately silent.
+        try:
+            if getattr(event, "app", None) is not None:
+                notify(message)
+        except Exception:
+            pass
 
     @repl.add_key_binding("f7")
     def _(event):

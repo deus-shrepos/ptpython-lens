@@ -11,6 +11,7 @@ A [ptpython](https://github.com/prompt-toolkit/ptpython) configuration that turn
 - **Run any script, module or console entry point** under the tracer, or load it into an interactive enhanced ptpython shell with its globals and F7/F8/F9 available.
 - **OS visibility:** Python-visible audited actions (portable), Linux/WSL syscalls imported from `strace`, and bytecode-generation (`compile()`) cost per command.
 - **CPython-internal C stacks:** Linux/WSL `perf` samples with native call chains, including interpreter internals, attached to the trace's timeline.
+- **A viewer that teaches itself:** `?` opens a scrollable guided tour (workflow, what each view answers, keys, tips, glossary) and `V` opens a plain-language view chooser. Narrow terminals get a compact header and context footer instead of twelve clipped tabs.
 
 It was written for reading coroutine runtimes, such as a hand-written kernel with traps, a ready queue and a sleep heap, and asyncio code, but it works on any Python you type at the prompt.
 
@@ -91,7 +92,7 @@ ptpython compiles every command under the name `<stdin>`, so tracebacks cannot s
 
 ## F8, F7 and F9 at a glance
 
-- **F8** cycles `off → record the next command → record every command → off`. The status bar shows `TRACE` / `SAMPLE` / `TRACE+SAMPLE` plus recording levels, with a `-NEXT` suffix while the next command is armed. A “next” recording disarms itself after the command, even if it raised. A programmatic `tracing.record()`/`session.run()` call does not consume a pending arm.
+- **F8** cycles `off → record the next command → record every command → off`. The status bar shows `TRACE` / `SAMPLE` / `TRACE+SAMPLE` plus recording levels, with a `-NEXT` suffix while the next command is armed; F8 also prints a short message explaining the new state. A “next” recording disarms itself after the command, even if it raised. A programmatic `tracing.record()`/`session.run()` call does not consume a pending arm.
 - **F7** opens the last trace. An exception raised by a traced command is attached to that trace and stays in history.
 - **F9** opens the last exception. If the exception happened in a traced command, F9 shows `TRACE available (t)`; **t** opens the viewer at the selected frame's step. In the trace viewer, **Ctrl-E** goes back to the exception chain.
 - The last trace is also available at the prompt as `_trace`; the session is `lens`, and the shared settings object is `tracing`.
@@ -140,7 +141,7 @@ F9 opens the most recent exception. The left side shows the exception, one line 
 
 ## Trace viewer
 
-`Tab`, the number keys, `!` (OS) or `@` (C stacks) switch views. `?` shows a glossary, `S` opens the settings, and `q` closes it. The history list is **H**.
+`Tab`, the number keys, `!` (OS) or `@` (C stacks) switch views; `V` opens a menu that explains what each view answers. `?` opens a scrollable guide (workflow, views, keys, tips and glossary), `S` opens the settings, and `q` closes it. The history list is **H**. On narrow terminals the tab bar collapses to the current view and `V views`; on narrow terminals the footer shows the context keys and the guide holds the full reference.
 
 | Key | View | What it shows |
 | --- | --- | --- |
@@ -174,6 +175,8 @@ F9 opens the most recent exception. The left side shows the exception, one line 
 | `H` | open the trace history; Enter selects a trace |
 | `W` / `J` | write an HTML report (with the walkthrough) / a JSON trace; prompts for a path |
 | `Ctrl-E` | open the exception chain when this trace is attached to an exception |
+| `V` | open the view chooser: all views with a one-line “question this answers” |
+| `?` | open/close the scrollable guide (j/k scroll; g/G top/bottom) |
 | `S` | settings for the next recording |
 | `q` | close the viewer |
 
