@@ -49,6 +49,8 @@ def test_flow_guide_has_a_flow_section(record, kernel_ns, viewer, recorder, scre
     assert "h/l or [ ] lifeline" in text
     assert "▸ marks the selected row" in text
     assert "turn separator" in text
+    assert "Replaying a trace" in text
+    assert "P starts a replay" in text
 
 
 def test_flow_state_pane_names_what_a_suspended_lifeline_waits_for(

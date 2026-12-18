@@ -71,6 +71,103 @@ def test_flow_suppression_drops_empty_lifelines(record, viewer, recorder, screen
         assert any("worker" in lane.label for lane in v.flow_lanes)
 
 
+def test_replay_limits_flow_to_history_and_restores(kernel_viewer):
+    v = kernel_viewer
+    v._activate_view("flow")
+    v._apply_filter()
+    full = list(v.flow_ids)
+    assert len(full) > 4
+    v.flow_cursor = len(full) // 2
+    start = v.flow_ids[v.flow_cursor]
+    v._start_replay()
+    try:
+        assert v.replay_active and v.replay_playing
+        assert v.replay_ids == full
+        assert v.replay_pos == len(full) // 2
+        assert v._replay_cutoff() == start
+        assert v.flow_ids == full[: v.replay_pos + 1]
+        header = "".join(text for _, text in v._header())
+        footer = "".join(text for _, text in v._footer())
+        assert "replay" in header and "P exit" in footer
+
+        v._toggle_replay_play()
+        assert not v.replay_playing
+        v._toggle_replay_play()
+        assert v.replay_playing
+        v._advance_replay()
+        assert v.replay_pos == len(full) // 2 + 1
+        assert v._replay_cutoff() == full[v.replay_pos]
+        assert v.flow_ids == full[: v.replay_pos + 1]
+        assert len(v.flow_rows) == len(v.trace.events)
+
+        v._toggle_replay_play()
+        assert not v.replay_playing
+        v._change_replay_speed(1)
+        assert v.replay_speed == 2.0
+        v._stop_replay()
+        assert not v.replay_active
+        assert v.flow_ids == full
+    finally:
+        if v.replay_active:
+            v._stop_replay()
+
+
+def test_replay_timer_advances_and_can_be_cancelled(kernel_viewer, monkeypatch):
+    v = kernel_viewer
+    v._activate_view("flow")
+    v._apply_filter()
+
+    class Handle:
+        def __init__(self):
+            self.cancelled = False
+
+        def cancel(self):
+            self.cancelled = True
+
+    class Loop:
+        def __init__(self):
+            self.calls = []
+
+        def call_later(self, delay, callback):
+            handle = Handle()
+            self.calls.append((delay, callback, handle))
+            return handle
+
+    loop = Loop()
+    monkeypatch.setattr(v.app, "loop", loop, raising=False)
+    v.flow_cursor = min(4, max(len(v.flow_ids) - 3, 0))
+    v._start_replay()
+    try:
+        assert loop.calls and 0 < loop.calls[-1][0]
+        before = v.replay_pos
+        loop.calls[-1][1]()
+        assert v.replay_pos == before + 1
+        latest = loop.calls[-1][2]
+        v._stop_replay()
+        assert latest.cancelled
+    finally:
+        if v.replay_active:
+            v._stop_replay()
+
+
+def test_replay_from_steps_uses_the_step_sequence(kernel_viewer):
+    v = kernel_viewer
+    v._activate_view("steps")
+    v._apply_filter()
+    full_steps = list(v.step_ids)
+    assert len(full_steps) > 4
+    v.step_cursor = len(full_steps) // 3
+    start = v.step_ids[v.step_cursor]
+    v._start_replay()
+    try:
+        assert v.replay_ids == full_steps
+        assert v._replay_cutoff() == start
+        assert all(i <= start for i in v.flow_ids)
+    finally:
+        if v.replay_active:
+            v._stop_replay()
+
+
 def test_object_origin_and_history(kernel_viewer):
     t = kernel_viewer.trace
     task1 = next(p for p in t.participants if p.label == "Task#1")

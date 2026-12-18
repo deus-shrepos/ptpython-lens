@@ -7,6 +7,7 @@ A [ptpython](https://github.com/prompt-toolkit/ptpython) configuration that turn
 - **Helix editing mode** alongside ptpython's Vi and Emacs modes.
 - **F5 floating live window** — stacks, heap types, sockets, coroutines and open files.
 - **F7 trace viewer** — summary, tree, steps, flow, objects, timeline, profile, source heat map, memory, flame, OS audit/syscalls and native C stacks.
+- **Replay** — play the recorded Steps/Flow sequence with Flow growing historically up to the current event.
 - **F8 recording modes** — off / next command / every command, with event and low-overhead sampling modes.
 - **F9 exception explorer** with cross-links to the recorded trace.
 - **Focused debugging** — watchpoints, tracepoints, stop conditions, library focus, suppression and library stubs.
@@ -60,6 +61,7 @@ Config-only installs copy the files ptpython loads; the package install also cre
 | `F8` | Cycle recording: off → next command → every command |
 | `F9` | Open the last exception |
 | `F2` | ptpython options sidebar |
+| `P` | In Steps/Flow: start/stop replay; `Space` pauses/resumes, `+`/`-` change speed |
 | `?` | Viewer guide (scrollable; explains every view and key) |
 | `V` | Viewer view chooser |
 | `S` | Viewer settings for the next recording |
@@ -97,6 +99,8 @@ tracing.c_calls = True
 Sampling mode uses a background stack sampler for long runs and feeds the Flame view; event mode gives line, object, flow and async detail. Both modes can be combined. Event traces are capped at 50,000 events by default.
 
 Views: `1` Summary, `2` Tree, `3` Steps, `4` Flow, `5` Objects, `6` Timeline, `7` Profile, `8` Source, `9` Memory, `0` Flame, `!` OS, `@` C stacks. Use `?` for the full guide and `V` for a plain-language view chooser; the header/footer become compact on narrow terminals.
+
+In **Steps** or **Flow**, `P` replays from the selected row (and `Space` starts replay too). `Space` pauses/resumes, `+`/`-` change speed, and `P` exits. While replaying, **Flow shows only the history up to the current replay position**, so rows and lifelines appear as the recorded events happen; exiting restores the full Flow. Playback follows recorded timing with a small minimum per step so millisecond traces remain watchable. At the end, `Space` restarts. Replay works on the current trace and on traces loaded from history (`H`).
 
 ## Focused debugging
 

@@ -104,6 +104,10 @@ history. It deep-copies the trace first, then derives views from the model:
 - OS and C-stack views merge the side-channel records;
 - memory/flame views use the memory report and sampling profile.
 
+Replay is a viewer-only state: it advances through the current Steps/Flow row
+sequence and supplies an event cutoff to `build_flow`, so Flow has only the
+history that has happened at that position. No new trace data is recorded.
+
 `ExceptionViewer` is separate but links to the trace when one was attached to
 the exception. `_debug_loop()` in the adapter handles the cross-navigation.
 The `?` guide and `V` view chooser are presentation-layer features that explain

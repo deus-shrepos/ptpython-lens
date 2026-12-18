@@ -20,7 +20,9 @@ C stacks  Perf samples with CPython-internal/native C call chains (@ key).
 H is trace history, S is settings, V is the view chooser, ? is the
 scrollable guide, v opens the value pager, B/a bookmark or note a step,
 m shows marked steps, : jumps to a step/time, / filters with a regular
-expression, and Ctrl-E links to the exception explorer.
+expression, and Ctrl-E links to the exception explorer. In Steps/Flow, P or
+Space starts a replay from the selected row; Space pauses/resumes, +/- changes
+speed, P exits, and Flow shows only the history up to the replay position.
 """
 
 from __future__ import annotations
@@ -153,6 +155,9 @@ PROFILE_SORTS = ("self", "total", "calls")
 FILTERABLE = ("tree", "steps", "flow", "objects", "profile", "memory", "os",
               "cstacks")
 EIGHTHS = " ▏▎▍▌▋▊▉"
+REPLAY_SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
+REPLAY_DEFAULT_SPEED = 1.0
+REPLAY_MIN_DELAY = 0.05
 
 # The short explanations are used both by the `V` chooser and the `?` guide.
 # They are deliberately questions a programmer is likely to ask, not feature
@@ -175,8 +180,8 @@ VIEW_SUMMARIES = {
 VIEW_SHORT_KEYS = {
     "summary": "j/k scroll",
     "tree": "j/k  h/l fold  Enter steps",
-    "steps": "j/k step  o/u  n/N call  Enter steps",
-    "flow": "j/k  h/l or [ ]  f  n/N  C  e  r  u  Enter",
+    "steps": "j/k step  o/u  n/N call  Enter steps  P replay",
+    "flow": "j/k h/l or [ ] f n/N C e r u Enter P replay",
     "objects": "j/k  [ ] attribute  Enter Flow",
     "timeline": "j/k lane  h/l run  Enter steps",
     "profile": "j/k  s sort  Enter tree",
@@ -1130,7 +1135,13 @@ class TraceViewer:
         self.hidden_events: list[bool] = []
         self._pattern_hits: dict[str, int] = {}
         self.hidden_nodes: set[int] = set()
-        self._flow_hidden_signature: tuple[str, ...] | None = None
+        self._flow_model_signature = None
+        self.replay_active = False
+        self.replay_playing = False
+        self.replay_ids: list[int] = []
+        self.replay_pos = 0
+        self.replay_speed = REPLAY_DEFAULT_SPEED
+        self.replay_handle = None
         self.filter_text = ""
 
         # Readable names for objects and tasks; values in the trace are
@@ -1297,16 +1308,26 @@ class TraceViewer:
         self.original_trace.bookmarks = tuple(sorted(self.bookmarks))
         self.original_trace.notes = dict(self.notes)
 
+    def _invalidate(self) -> None:
+        app = getattr(self, "app", None)
+        if app is not None:
+            try:
+                app.invalidate()
+            except Exception:
+                pass
+
     async def run_async(self, **kwargs):
         try:
             return await self.app.run_async(**kwargs)
         finally:
+            self._cancel_replay_timer()
             self._sync_annotations()
 
     def run(self, **kwargs):
         try:
             return self.app.run(**kwargs)
         finally:
+            self._cancel_replay_timer()
             self._sync_annotations()
 
     # ====================================================== source / sampling
@@ -1464,12 +1485,14 @@ class TraceViewer:
             except re.error:
                 self._filter_re = None
         self._compute_hidden()
-        suppress_signature = tuple(self.settings.suppress)
-        if suppress_signature != self._flow_hidden_signature:
-            # Suppression changes which participants own any visible rows.
-            # Rebuilding omits lifelines with no remaining events; ordinary
-            # filtering below then works on the compact Flow model.
-            self._flow_hidden_signature = suppress_signature
+        replay_cutoff = self._replay_cutoff()
+        flow_signature = (tuple(self.settings.suppress), self.replay_active, replay_cutoff)
+        if flow_signature != self._flow_model_signature:
+            # Suppression changes which participants own any visible rows, and
+            # replay changes the historical cutoff. Rebuilding omits lifelines
+            # with no remaining events; ordinary filtering below then works on
+            # the compact Flow model.
+            self._flow_model_signature = flow_signature
             self._rebuild_flow()
             self._index_lanes()
         # Steps: keep the cursor on the same step when possible.
@@ -1485,9 +1508,11 @@ class TraceViewer:
         if self.flow_lanes:
             current_flow = self.flow_ids[self.flow_cursor] if self.flow_ids else 0
             lanes = self.flow_lanes
+            replay_cutoff = self._replay_cutoff()
             self.flow_ids = [
                 i for i, row in enumerate(self.flow_rows)
                 if self._shown("flow", i)
+                and (replay_cutoff is None or i <= replay_cutoff)
                 and (self.flow_show_library or not row.library)
                 and (self.flow_show_folded or not row.folded)
                 and (not self.flow_changes_only or bool(t.events[i].changed))
@@ -1670,6 +1695,12 @@ class TraceViewer:
             extra.append(("class:mark", f"   ★{len(self.bookmarks)} note {len(self.notes)}"))
         if self.hidden_nodes:
             extra.append(("class:hidden", f"   {len(self.hidden_nodes)} calls suppressed (S)"))
+        if self.replay_active and self.replay_ids:
+            total = len(self.replay_ids)
+            finished = self.replay_pos >= total - 1 and not self.replay_playing
+            marker = "▶" if self.replay_playing else ("■" if finished else "⏸")
+            extra.append(("class:mark",
+                          f"   {marker} replay {self.replay_pos + 1}/{total} {self.replay_speed:g}x"))
         if self.message:
             extra.append(("class:filter", f"   {self.message}"))
 
@@ -1700,6 +1731,8 @@ class TraceViewer:
             return [("", " j/k choose   Enter open   q/Esc close")]
         if self.show_value:
             return [("", " j/k scroll   y copy via terminal clipboard   v/Esc close")]
+        if self.replay_active:
+            return [("", " replay:  Space pause/play   +/- speed   P exit   ? guide   q quit")]
         view_keys = {
             "flow": "j/k step  h/l or [ ] lifeline  f only it" + (" (on)" if self.flow_focus else "")
                     + "  n/N changes  C only changes" + (" (on)" if self.flow_changes_only else "")
@@ -1721,7 +1754,7 @@ class TraceViewer:
         }[self.view]
         full_keys = view_keys
         if self.view in ("steps", "flow"):
-            full_keys += "  c s b C calls/lines/bytecode  . , event kind"
+            full_keys += "  c s b C calls/lines/bytecode  . , event kind  Space/P replay"
         if self.view in ("tree", "steps", "flow", "profile"):
             full_keys += "  x suppress"
         if self.view in ("tree", "steps", "flow", "profile", "source"):
@@ -2234,6 +2267,14 @@ class TraceViewer:
                 "selected lifeline; e one lifeline per task vs per coroutine; n/N next/"
                 "previous attribute change; C changes only; Enter opens the step. "
                 "▸ marks the selected row.")
+        heading("Replaying a trace")
+        raw("", "In Steps or Flow, P starts a replay from the selected row; Space also starts "
+                "it. Space pauses and resumes, + / - change speed, and P stops replay. While "
+                "replaying, Flow shows only rows and lifelines up to the replay position, so "
+                "the diagram grows as the recorded events happen. Playback follows the "
+                "recorded gaps with a small minimum per step so millisecond traces stay visible.")
+        raw("", "When playback reaches the end, Space restarts it and P exits. Replay works "
+                "on the current trace and on any trace loaded from history (H).")
         heading("Reading the numbers")
         raw("", "Total time includes calls it made and time spent waiting. Self time is "
                 "only that function's own code and untraced library calls.")
@@ -3570,6 +3611,166 @@ class TraceViewer:
         out.append([("class:dim", " Press 0 for the flame view, S to change the recording mode.")])
         return out
 
+    # ============================================================= replay
+
+    def _replay_cutoff(self) -> int | None:
+        """The event index currently visible at the replay position."""
+        if not self.replay_active or not self.replay_ids:
+            return None
+        pos = min(max(self.replay_pos, 0), len(self.replay_ids) - 1)
+        return self.replay_ids[pos]
+
+    def _flow_hidden_mask(self):
+        cutoff = self._replay_cutoff()
+        if cutoff is None:
+            return self.hidden_events or None
+        events = self.trace.events
+        hidden = list(self.hidden_events)
+        if len(hidden) < len(events):
+            hidden.extend([False] * (len(events) - len(hidden)))
+        for i in range(cutoff + 1, len(events)):
+            hidden[i] = True
+        return hidden
+
+    def _start_replay(self) -> None:
+        if self.replay_active:
+            return
+        if self.view not in ("steps", "flow"):
+            self.message = "Replay is available in Steps (3) and Flow (4)."
+            self._invalidate()
+            return
+        ids = list(self.step_ids if self.view == "steps" else self.flow_ids)
+        cursor = self.step_cursor if self.view == "steps" else self.flow_cursor
+        if not ids:
+            self.message = "No visible events to replay."
+            self._invalidate()
+            return
+        if cursor >= len(ids) - 1:
+            cursor = 0
+        self.replay_ids = ids
+        self.replay_pos = max(0, min(cursor, len(ids) - 1))
+        self.replay_active = True
+        self.replay_playing = True
+        self.message = "Replay started; Space pauses, P exits."
+        self._apply_filter()
+        self._sync_replay_cursors()
+        self._schedule_replay()
+        self._invalidate()
+
+    def _stop_replay(self) -> None:
+        if not self.replay_active:
+            return
+        current_event = self._replay_cutoff()
+        self.replay_active = False
+        self.replay_playing = False
+        self._cancel_replay_timer()
+        self.replay_ids = []
+        self.replay_pos = 0
+        self._apply_filter()
+        if current_event is not None:
+            self._sync_cursors_to_event(current_event)
+        self.message = "Replay stopped; showing full Flow."
+        self._invalidate()
+
+    def _sync_cursors_to_event(self, event: int) -> None:
+        if self.step_ids:
+            self.step_cursor = min(
+                max(bisect_right(self.step_ids, event) - 1, 0), len(self.step_ids) - 1,
+            )
+        if self.flow_ids:
+            self.flow_cursor = min(
+                max(bisect_right(self.flow_ids, event) - 1, 0), len(self.flow_ids) - 1,
+            )
+
+    def _sync_replay_cursors(self) -> None:
+        cutoff = self._replay_cutoff()
+        if cutoff is not None:
+            self._sync_cursors_to_event(cutoff)
+
+    def _toggle_replay_play(self) -> None:
+        if not self.replay_active:
+            return
+        if self.replay_playing:
+            self.replay_playing = False
+            self._cancel_replay_timer()
+            self.message = "Replay paused."
+        else:
+            if self.replay_pos >= len(self.replay_ids) - 1:
+                self.replay_pos = 0
+                self._apply_filter()
+                self._sync_replay_cursors()
+            self.replay_playing = True
+            self.message = "Replay playing."
+            self._schedule_replay()
+        self._invalidate()
+
+    def _advance_replay(self) -> None:
+        self.replay_handle = None
+        if not self.replay_active or not self.replay_ids or not self.replay_playing:
+            return
+        if self.replay_pos + 1 >= len(self.replay_ids):
+            self.replay_playing = False
+            self.message = "Replay finished; Space restarts, P exits."
+            self._invalidate()
+            return
+        self.replay_pos += 1
+        self._apply_filter()
+        self._sync_replay_cursors()
+        if self.replay_pos + 1 >= len(self.replay_ids):
+            self.replay_playing = False
+            self.message = "Replay finished; Space restarts, P exits."
+        if self.replay_playing:
+            self._schedule_replay()
+        self._invalidate()
+
+    def _change_replay_speed(self, direction: int) -> None:
+        speeds = REPLAY_SPEEDS
+        try:
+            index = speeds.index(self.replay_speed)
+        except ValueError:
+            index = speeds.index(REPLAY_DEFAULT_SPEED)
+        index = min(max(index + direction, 0), len(speeds) - 1)
+        self.replay_speed = speeds[index]
+        if self.replay_playing:
+            self._schedule_replay()
+        self.message = f"Replay speed {self.replay_speed:g}x."
+        self._invalidate()
+
+    def _replay_delay(self) -> float:
+        if not self.replay_active or not self.replay_ids:
+            return 0.0
+        if self.replay_pos + 1 >= len(self.replay_ids):
+            return 0.0
+        prev = self.trace.events[self.replay_ids[self.replay_pos]]
+        nxt = self.trace.events[self.replay_ids[self.replay_pos + 1]]
+        delta = max(nxt.t_ns - prev.t_ns, 0) / 1e9
+        return max(delta, REPLAY_MIN_DELAY) / max(self.replay_speed, 0.01)
+
+    def _cancel_replay_timer(self) -> None:
+        handle = self.replay_handle
+        self.replay_handle = None
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+
+    def _schedule_replay(self) -> None:
+        self._cancel_replay_timer()
+        if not self.replay_active or not self.replay_playing:
+            return
+        delay = self._replay_delay()
+        if delay <= 0:
+            return
+        app = getattr(self, "app", None)
+        loop = getattr(app, "loop", None) if app is not None else None
+        if loop is None:
+            return
+        try:
+            self.replay_handle = loop.call_later(delay, self._advance_replay)
+        except Exception:
+            self.replay_handle = None
+
     # ============================================================== flow
 
     def _rebuild_flow(self) -> None:
@@ -3577,7 +3778,7 @@ class TraceViewer:
         self.flow_lanes, self.flow_rows = build_flow(
             self.trace, self.names, self.flow_collapse,
             show_library=self.flow_show_library,
-            hidden_events=self.hidden_events or None,
+            hidden_events=self._flow_hidden_mask(),
         )
         self.flow_lane_of = {lane.pid: j for j, lane in enumerate(self.flow_lanes)}
         # Which lifeline each call frame sits on, to mark lifelines on the stack.
@@ -3700,6 +3901,8 @@ class TraceViewer:
 
     def _flow_diagram(self) -> StyleAndTextTuples:
         if not self.flow_lanes:
+            if self.replay_active:
+                return [("class:dim", " No Flow rows have happened yet at this replay position.\n")]
             if any(self.hidden_events):
                 return [("class:dim",
                          " All Flow rows are hidden by suppression patterns (S to change).\n")]
@@ -4182,6 +4385,7 @@ class TraceViewer:
         in_value = Condition(lambda: self.show_value)
         in_help = Condition(lambda: self.show_help)
         in_views = Condition(lambda: self.show_views)
+        replaying = Condition(lambda: self.replay_active)
 
         @common.add("j", filter=in_history)
         @common.add("down", filter=in_history)
@@ -4300,9 +4504,30 @@ class TraceViewer:
                     len(self.history) - 1), 0)
             self._focus_main(event.app)
 
+        @common.add("P", filter=~helping)
+        def _(event):
+            if self.replay_active:
+                self._stop_replay()
+            else:
+                self._start_replay()
+
+        @common.add("+", filter=~helping & replaying)
+        @common.add("=", filter=~helping & replaying)
+        def _(event):
+            self._change_replay_speed(1)
+
+        @common.add("-", filter=~helping & replaying)
+        def _(event):
+            self._change_replay_speed(-1)
+
+        @common.add("space", filter=~helping & replaying)
+        def _(event):
+            self._toggle_replay_play()
+
         @common.add("q", filter=~helping)
         @common.add("c-c")
         def _(event: KeyPressEvent) -> None:
+            self._cancel_replay_timer()
             event.app.exit()
 
         @common.add("escape", eager=True, filter=~helping & ~filtered)
@@ -4741,7 +4966,7 @@ class TraceViewer:
             elif node.parent is not None:
                 self._select_node(node.parent)
 
-        @tr.add("space")
+        @tr.add("space", filter=~replaying)
         def _(event):
             node = self._selected_node()
             if node is not None and node.children:
@@ -4770,6 +4995,10 @@ class TraceViewer:
         st = per_view["steps"]
         add_list_moves(st, lambda: self.step_cursor,
                        lambda v: setattr(self, "step_cursor", v), lambda: len(self.step_ids))
+
+        @st.add("space", filter=~replaying)
+        def _(event):
+            self._start_replay()
 
         def current() -> Event:
             return self.trace.events[self.step_ids[self.step_cursor]]
@@ -4845,6 +5074,10 @@ class TraceViewer:
         fl = per_view["flow"]
         add_list_moves(fl, lambda: self.flow_cursor,
                        lambda v: setattr(self, "flow_cursor", v), lambda: len(self.flow_ids))
+
+        @fl.add("space", filter=~replaying)
+        def _(event):
+            self._start_replay()
 
         def select_lane(delta: int) -> None:
             if self.flow_lanes:

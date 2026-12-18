@@ -16,7 +16,9 @@ F7 opens the last trace (Python 3.12+), with views: Summary, Tree, Steps,
 Flow, Objects, Timeline, Profile, Source heat map, Memory, Flame
 (samples), OS (audit/syscalls, key !) and C stacks (perf native stacks,
 key @). H opens trace history; S opens settings; V chooses a view; ? opens
-the scrollable guide.
+the scrollable guide. In Steps/Flow, P (or Space) starts a replay, Space
+pauses/resumes, +/- changes speed, and P stops it; Flow shows only the
+history up to the replay position.
 `tracing.audit = True` records OS-facing audit events;
 `tracing.c_stacks = True` samples CPython/native C stacks with perf on
 Linux/WSL; `lens.attach_strace(path)` and `lens.attach_cstacks(path)`
