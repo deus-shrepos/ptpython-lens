@@ -108,7 +108,7 @@ tracing.focus_on("asyncio")                        # trace library code normally
 tracing.add("Kernel.handle")                       # hide a call tree
 ```
 
-Watch/trace/stop expressions are restricted (no arbitrary calls, lambdas, keyword arguments or dunder access) and evaluation errors are counted in `trace.rule_errors` rather than breaking the program. Suppress a selected function with `x` in Tree/Steps/Flow/Profile. Library stubs (`u` in settings, or `tracing.library_stubs = True`) show library call boundaries so you can select one and press `i` to focus its module on the next run.
+Watch/trace/stop expressions are restricted (no arbitrary calls, lambdas, keyword arguments or dunder access) and evaluation errors are counted in `trace.rule_errors` rather than breaking the program. Suppress a selected function with `x` in Tree/Steps/Flow/Profile; it is hidden in those views and skipped when recording, and Flow also drops lifelines left empty. Library stubs (`u` in settings, or `tracing.library_stubs = True`) show library call boundaries so you can select one and press `i` to focus its module on the next run.
 
 ## Running programs and shells
 

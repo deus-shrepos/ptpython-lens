@@ -846,7 +846,7 @@ class FlowRow:
 
 
 def build_flow(trace: Trace, names: Names, collapse: bool,
-               show_library: bool = True) -> tuple[list[FlowLane], list[FlowRow]]:
+               show_library: bool = True, hidden_events=None) -> tuple[list[FlowLane], list[FlowRow]]:
     """Lay each step out as a row between lifelines.
 
     With collapse on, every coroutine in an await chain shares the lifeline
@@ -857,7 +857,9 @@ def build_flow(trace: Trace, names: Names, collapse: bool,
 
     show_library controls whether library-stub calls get their own lifelines
     and rows; the viewer keeps them off by default because they explode the
-    diagram. Rows stay aligned with event indices either way.
+    diagram. Rows stay aligned with event indices either way. ``hidden_events``
+    marks events suppressed in the current view; those rows stay as placeholders
+    so indices remain aligned, but they do not create lifelines.
     """
     nodes, events, parts = trace.nodes, trace.events, trace.participants
 
@@ -905,6 +907,11 @@ def build_flow(trace: Trace, names: Names, collapse: bool,
 
     rows: list[FlowRow] = []
     for i, e in enumerate(events):
+        if hidden_events is not None and hidden_events[i]:
+            # Keep one placeholder row per event so indices stay aligned, but
+            # do not create a lifeline for suppressed calls/participants.
+            rows.append(FlowRow(i, -1, -1, e.kind, "", True, True, 0, False))
+            continue
         node = nodes[e.node]
         kind = e.kind
         if node.stub and not show_library:
@@ -1123,6 +1130,7 @@ class TraceViewer:
         self.hidden_events: list[bool] = []
         self._pattern_hits: dict[str, int] = {}
         self.hidden_nodes: set[int] = set()
+        self._flow_hidden_signature: tuple[str, ...] | None = None
         self.filter_text = ""
 
         # Readable names for objects and tasks; values in the trace are
@@ -1456,6 +1464,14 @@ class TraceViewer:
             except re.error:
                 self._filter_re = None
         self._compute_hidden()
+        suppress_signature = tuple(self.settings.suppress)
+        if suppress_signature != self._flow_hidden_signature:
+            # Suppression changes which participants own any visible rows.
+            # Rebuilding omits lifelines with no remaining events; ordinary
+            # filtering below then works on the compact Flow model.
+            self._flow_hidden_signature = suppress_signature
+            self._rebuild_flow()
+            self._index_lanes()
         # Steps: keep the cursor on the same step when possible.
         current = self.step_ids[self.step_cursor] if self.step_ids else 0
         self.step_ids = [
@@ -1481,6 +1497,9 @@ class TraceViewer:
                                   lanes[row.src].label if row.src >= 0 else "")
             ]
             self.flow_cursor = max(bisect_right(self.flow_ids, current_flow) - 1, 0)
+        else:
+            self.flow_ids = []
+            self.flow_cursor = 0
         # Objects: tracked objects first, then coroutines and generators.
         parts = t.participants
         self.object_rows = [
@@ -2208,7 +2227,9 @@ class TraceViewer:
         raw("", "Hidden by default: library stubs (u) and trivial returns/echoes (r). "
                 "Line rows are shown when they change an attribute; s shows all lines. "
                 "C calls are shown when recorded and c toggles them. The status line above "
-                "the rows always says how many rows are shown and what is hidden.")
+                "the rows always says how many rows are shown and what is hidden. "
+                "Suppressed calls are hidden in Tree, Steps, Flow and Profile; Flow "
+                "also drops lifelines left empty by suppression.")
         raw("", "Flow keys: j/k row; h/l or [ ] lifeline; f keep only rows touching the "
                 "selected lifeline; e one lifeline per task vs per coroutine; n/N next/"
                 "previous attribute change; C changes only; Enter opens the step. "
@@ -3556,6 +3577,7 @@ class TraceViewer:
         self.flow_lanes, self.flow_rows = build_flow(
             self.trace, self.names, self.flow_collapse,
             show_library=self.flow_show_library,
+            hidden_events=self.hidden_events or None,
         )
         self.flow_lane_of = {lane.pid: j for j, lane in enumerate(self.flow_lanes)}
         # Which lifeline each call frame sits on, to mark lifelines on the stack.
@@ -3678,6 +3700,9 @@ class TraceViewer:
 
     def _flow_diagram(self) -> StyleAndTextTuples:
         if not self.flow_lanes:
+            if any(self.hidden_events):
+                return [("class:dim",
+                         " All Flow rows are hidden by suppression patterns (S to change).\n")]
             if any(self.trace.nodes[e.node].stub for e in self.trace.events):
                 return [("class:dim",
                          " Only library stubs were recorded. Press u to show them, or use "

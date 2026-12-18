@@ -45,6 +45,32 @@ def test_flow_expanded_has_a_lifeline_per_coroutine(kernel_viewer):
     assert sum(label.startswith("trap") for label in labels) == 4
 
 
+def test_flow_suppression_drops_empty_lifelines(record, viewer, recorder, screen):
+    ns = {"__name__": "__main__"}
+    exec(compile(
+        "import asyncio\n"
+        "async def worker():\n"
+        "    await asyncio.sleep(0.02)\n"
+        "async def main():\n"
+        "    t = asyncio.create_task(worker(), name='child')\n"
+        "    await t\n", "<repl-100>", "exec"), ns)
+    _, trace = record("asyncio.run(main())", ns, lines=True)
+    with create_pipe_input() as inp:
+        v = viewer.TraceViewer(
+            trace, settings=recorder.TraceSettings(), input=inp, output=screen,
+        )
+        v._activate_view("flow")
+        v._apply_filter()
+        assert any("worker" in lane.label for lane in v.flow_lanes)
+        v.settings.add("worker")
+        v._apply_filter()
+        assert not any("worker" in lane.label for lane in v.flow_lanes)
+        assert len(v.flow_rows) == len(trace.events)
+        v.settings.remove("worker")
+        v._apply_filter()
+        assert any("worker" in lane.label for lane in v.flow_lanes)
+
+
 def test_object_origin_and_history(kernel_viewer):
     t = kernel_viewer.trace
     task1 = next(p for p in t.participants if p.label == "Task#1")
