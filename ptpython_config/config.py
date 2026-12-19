@@ -18,8 +18,8 @@ Flow, Objects, Timeline, Profile, Source heat map, Memory, Flame
 key @). H opens trace history; S opens settings; V chooses a view; ? opens
 the scrollable guide. In Steps/Flow, P (or Space) starts a replay, Space
 pauses/resumes, +/- changes speed, and P stops it; Flow shows only the
-history up to the replay position. In Flow, M toggles a flat component
-interaction map.
+history up to the replay position. In Flow, M toggles a left-to-right
+component architecture map.
 `tracing.audit = True` records OS-facing audit events;
 `tracing.c_stacks = True` samples CPython/native C stacks with perf on
 Linux/WSL; `lens.attach_strace(path)` and `lens.attach_cstacks(path)`

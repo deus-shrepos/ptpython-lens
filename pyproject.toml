@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ptpython-lens"
-version = "0.11.0"
+version = "0.12.0"
 description = "A ptpython config: Helix editing mode, an exception explorer, and a trace viewer for calls, coroutines and objects."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -21,7 +21,7 @@ H is trace history, S is settings, V is the view chooser, ? is the
 scrollable guide, v opens the value pager, B/a bookmark or note a step,
 m shows marked steps, : jumps to a step/time, / filters with a regular
 expression, and Ctrl-E links to the exception explorer. In Flow, M switches the
-whole view to an aggregated component interaction map. In Steps/Flow, P or
+whole view to a left-to-right component architecture map. In Steps/Flow, P or
 Space starts a replay from the selected row; Space pauses/resumes, +/- changes
 speed, P exits, and Flow shows only the history up to the replay position.
 """
@@ -142,6 +142,14 @@ STYLE = Style.from_dict(
         "syn.class": "#8be9fd",
         "syn.self": "#f8f8f2 italic",
         "syn.const": "#bd93f9",
+        "map.command": "#ffd75f bold",
+        "map.function": "#87af5f",
+        "map.object": "#5fafd7",
+        "map.coroutine": "#af87d7",
+        "map.generator": "#af87d7",
+        "map.loop": "#5fafaf",
+        "map.line": "#5f5f5f",
+        "map.label": "#b0b0b0",
     }
 )
 
@@ -169,6 +177,14 @@ FLOW_KIND_PLURALS = {
     "unwind": "unwinds",
     "raise": "raises",
 }
+FLOW_KIND_CODES = {
+    "call": "c",
+    "resume": "r",
+    "yield": "y",
+    "return": "t",
+    "unwind": "u",
+    "raise": "e",
+}
 FLOW_NODE_KINDS = {
     "command": "command",
     "function": "function",
@@ -177,6 +193,15 @@ FLOW_NODE_KINDS = {
     "generator": "generator",
     "loop": "event loop",
 }
+FLOW_NODE_ICONS = {
+    "command": "▶",
+    "function": "ƒ",
+    "object": "◉",
+    "coroutine": "⟳",
+    "generator": "↻",
+    "loop": "∞",
+}
+FLOW_MAP_NODE_WIDTH = 40
 
 # The short explanations are used both by the `V` chooser and the `?` guide.
 # They are deliberately questions a programmer is likely to ask, not feature
@@ -186,7 +211,7 @@ VIEW_SUMMARIES = {
     "summary": "The whole story: result, time, concurrency, errors and next steps.",
     "tree": "What called what, nested, with total and self time for each call.",
     "steps": "The exact event order; inspect source, values, stack and locals.",
-    "flow": "How control moved between objects, coroutines and tasks; M shows a flat component map.",
+    "flow": "How control moved between objects, coroutines and tasks; M shows a flat architecture map.",
     "objects": "Who holds your objects and how each attribute changed.",
     "timeline": "When each task/thread ran, waited, and overlapped with others.",
     "profile": "Which functions spent the most self time; sort and drill in.",
@@ -1202,22 +1227,33 @@ def build_flow_map(lanes: list[FlowLane], rows: list[FlowRow],
     )
 
 
-def format_flow_counts(counts: dict[str, int]) -> str:
-    """Format interaction counts, for example "3 calls · 2 resumes"."""
+def format_flow_counts(counts: dict[str, int], compact: bool = False) -> str:
+    """Format interaction counts.
+
+    Full labels read "3 calls · 2 resumes"; compact labels use the single-letter
+    codes from FLOW_KIND_CODES (for example "3c 2r") so the map stays narrow.
+    """
     parts: list[str] = []
     for kind in FLOW_KIND_ORDER:
         count = counts.get(kind, 0)
         if not count:
             continue
-        word = kind if count == 1 else FLOW_KIND_PLURALS.get(kind, kind + "s")
-        parts.append(f"{count} {word}")
+        if compact:
+            code = FLOW_KIND_CODES.get(kind, kind[:1])
+            parts.append(f"{count}{code}")
+        else:
+            word = kind if count == 1 else FLOW_KIND_PLURALS.get(kind, kind + "s")
+            parts.append(f"{count} {word}")
     for kind in sorted(counts):
         if kind in FLOW_KIND_ORDER:
             continue
         count = counts[kind]
-        word = kind if count == 1 else kind + "s"
-        parts.append(f"{count} {word}")
-    return " · ".join(parts)
+        if compact:
+            parts.append(f"{count}{kind[:1]}")
+        else:
+            word = kind if count == 1 else kind + "s"
+            parts.append(f"{count} {word}")
+    return " ".join(parts) if compact else " · ".join(parts)
 
 
 def _clip_map_text(text: str, width: int) -> str:
@@ -1230,99 +1266,235 @@ def _clip_map_text(text: str, width: int) -> str:
     return text[:width - 1] + "…"
 
 
+def _map_edge_label(edge: FlowMapEdge, parent: int, child: int) -> str:
+    parts: list[str] = []
+    down = edge.counts_to(parent, child)
+    up = edge.counts_to(child, parent)
+    if down:
+        parts.append("→ " + format_flow_counts(down, compact=True))
+    if up:
+        parts.append("← " + format_flow_counts(up, compact=True))
+    return "  ".join(parts)
+
+
+def _slice_styled_text(parts: StyleAndTextTuples, start: int,
+                       width: int) -> StyleAndTextTuples:
+    if width <= 0:
+        return []
+    out: StyleAndTextTuples = []
+    pos = 0
+    for style, text in parts:
+        end = pos + len(text)
+        if end <= start:
+            pos = end
+            continue
+        if pos >= start + width:
+            break
+        low = max(start - pos, 0)
+        high = min(end - start, width)
+        if high > low:
+            out.append((style, text[low:high]))
+        pos = end
+    return out
+
+
 def render_flow_map(flow_map: FlowMap, lanes: list[FlowLane],
                     width: int) -> list[StyleAndTextTuples]:
-    """Render an aggregated Flow map as boxes-and-arrows terminal text."""
+    """Render the component graph as a left-to-right architecture map."""
     width = max(width, 1)
+    icon_legend = " ".join(
+        f"{FLOW_NODE_ICONS[kind]} {FLOW_NODE_KINDS.get(kind, kind)}"
+        for kind in FLOW_NODE_ICONS
+    )
     lines: list[StyleAndTextTuples] = [
         [("class:title", " Flow map"),
          ("class:dim", _clip_map_text(
              f"   {len(flow_map.nodes)} components · {len(flow_map.edges)} links · "
              f"{flow_map.total} interactions", max(width - 9, 0)))],
         [("class:dim", _clip_map_text(
-            " ↓ parent→child   ↑ child→parent   labels count recorded interactions", width))],
+            " → parent to child   ← child to parent", width))],
+        [("class:dim", _clip_map_text(
+            " labels: c=call  r=resume  y=yield  t=return  u=unwind  e=raise", width))],
+        [("class:dim", _clip_map_text(" " + icon_legend, width))],
         [],
     ]
     if not flow_map.nodes:
         lines.append([("class:dim", " No visible components at this position.")])
         return lines
 
+    raw_labels = {
+        node: lanes[node].label.replace("\n", " ") for node in flow_map.nodes
+    }
+    tile_widths = {
+        node: min(FLOW_MAP_NODE_WIDTH, len(raw_labels[node]) + 4)
+        for node in flow_map.nodes
+    }
+
+    depth: dict[int, int] = {}
+    for root in flow_map.roots:
+        depth[root] = 0
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            for child in flow_map.children.get(node, ()):
+                depth[child] = depth.get(node, 0) + 1
+                stack.append(child)
+    for node in flow_map.nodes:
+        depth.setdefault(node, 0)
+
+    column_width: dict[int, int] = {}
+    for node in flow_map.nodes:
+        level = depth[node]
+        column_width[level] = max(column_width.get(level, 0), tile_widths[node])
+
     tree_lookup: dict[tuple[int, int], FlowMapEdge] = {}
     for edge in flow_map.tree:
         tree_lookup[(edge.a, edge.b)] = edge
         tree_lookup[(edge.b, edge.a)] = edge
 
-    def box_for(node: int, prefix: str) -> list[StyleAndTextTuples]:
-        lane = lanes[node]
-        kind = FLOW_NODE_KINDS.get(lane.kind, lane.kind)
-        stats = (
-            f"{kind} · {flow_map.inside.get(node, 0)} internal · "
-            f"{flow_map.outgoing.get(node, 0)} out · "
-            f"{flow_map.incoming.get(node, 0)} in"
-        )
-        label = lane.label.replace("\n", " ")
-        max_inner = max(4, width - len(prefix) - 2)
-        desired = max(26, len(label) + 2, len(stats) + 2)
-        inner = max(4, min(52, desired, max_inner))
-        label_text = _clip_map_text(label, max(inner - 2, 0))
-        stats_text = _clip_map_text(stats, max(inner - 2, 0))
-        label_pad = max(inner - 1 - len(label_text), 0)
-        stats_pad = max(inner - 1 - len(stats_text), 0)
-        return [
-            [("class:dim", prefix),
-             ("class:dim", "┌" + "─" * inner + "┐")],
-            [("class:dim", prefix), ("class:dim", "│ "),
-             ("class:name", label_text), ("class:dim", " " * label_pad + "│")],
-            [("class:dim", prefix), ("class:dim", "│ "),
-             ("class:dim", stats_text), ("class:dim", " " * stats_pad + "│")],
-            [("class:dim", prefix),
-             ("class:dim", "└" + "─" * inner + "┘")],
-        ]
+    edge_widths: list[int] = []
+    for parent in flow_map.nodes:
+        for child in flow_map.children.get(parent, ()):
+            label = _map_edge_label(tree_lookup[(parent, child)], parent, child)
+            edge_widths.append(len(label))
+    gap = max(8, max(edge_widths, default=0) + 4)
 
-    def edge_labels(edge: FlowMapEdge, parent: int, child: int) -> list[str]:
-        result: list[str] = []
-        down = edge.counts_to(parent, child)
-        up = edge.counts_to(child, parent)
-        if down:
-            result.append("↓ " + format_flow_counts(down))
-        if up:
-            result.append("↑ " + format_flow_counts(up))
-        return result
+    column_x: dict[int, int] = {}
+    cursor_x = 0
+    for level in sorted(column_width):
+        column_x[level] = cursor_x
+        cursor_x += column_width[level] + gap
+    diagram_width = cursor_x - gap
 
-    def render_node(node: int, prefix: str) -> None:
-        lines.extend(box_for(node, prefix))
-        children = flow_map.children.get(node, [])
+    positions: dict[int, int] = {}
+    next_y = 0
+
+    def place(node: int) -> int:
+        nonlocal next_y
+        children = flow_map.children.get(node, ())
+        if not children:
+            y = next_y
+            positions[node] = y
+            next_y += 2
+            return y
+        y = place(children[0])
+        for child in children[1:]:
+            place(child)
+        positions[node] = y
+        return y
+
+    for root in flow_map.roots:
+        place(root)
+    height = max(positions.values()) + 1
+
+    canvas: list[list[tuple[str, str]]] = [
+        [(" ", "") for _ in range(diagram_width)] for _ in range(height)
+    ]
+
+    def put(y: int, x: int, text: str, style: str = "") -> None:
+        if not (0 <= y < height):
+            return
+        for offset, char in enumerate(text):
+            cell = x + offset
+            if 0 <= cell < diagram_width:
+                canvas[y][cell] = (char, style)
+
+    def put_parts(y: int, x: int, parts: StyleAndTextTuples) -> None:
+        for style, text in parts:
+            put(y, x, text, style)
+            x += len(text)
+
+    line_style = "class:map.line"
+    label_style = "class:map.label"
+    arrow_style = "class:mark"
+    for parent in flow_map.nodes:
+        children = flow_map.children.get(parent, ())
+        if not children:
+            continue
+        py = positions[parent]
+        px = column_x[depth[parent]]
+        pw = column_width[depth[parent]]
+        parent_right = px + pw - 1
+        if len(children) == 1:
+            child = children[0]
+            child_x = column_x[depth[child]]
+            arrow_x = child_x - 1
+            line_start = parent_right + 1
+            if arrow_x > line_start:
+                put(py, line_start, "─" * (arrow_x - line_start), line_style)
+            label = _map_edge_label(tree_lookup[(parent, child)], parent, child)
+            if label:
+                put(py, parent_right + 2, label, label_style)
+            put(py, arrow_x, "▶", arrow_style)
+            continue
+        trunk_x = parent_right + 2
+        put(py, parent_right + 1, "─", line_style)
+        last_y = max(positions[child] for child in children)
+        for y in range(py, last_y + 1):
+            put(y, trunk_x, "│", line_style)
         for index, child in enumerate(children):
-            last = index == len(children) - 1
-            connector = "└── " if last else "├── "
-            bar = "    " if last else "│   "
-            labels = edge_labels(tree_lookup[(node, child)], node, child)
-            for label_index, label in enumerate(labels):
-                lead = connector if label_index == 0 else bar
-                available = width - len(prefix) - len(lead)
-                text = _clip_map_text(label, max(available, 0))
-                lines.append([("class:dim", prefix + lead), ("class:mark", text)])
-            render_node(child, prefix + bar)
+            cy = positions[child]
+            if index == 0:
+                corner = "┬"
+            elif index == len(children) - 1:
+                corner = "└"
+            else:
+                corner = "├"
+            put(cy, trunk_x, corner, line_style)
+            child_x = column_x[depth[child]]
+            arrow_x = child_x - 1
+            branch_start = trunk_x + 1
+            if arrow_x > branch_start:
+                put(cy, branch_start, "─" * (arrow_x - branch_start), line_style)
+            label = _map_edge_label(tree_lookup[(parent, child)], parent, child)
+            if label:
+                put(cy, trunk_x + 2, label, label_style)
+            put(cy, arrow_x, "▶", arrow_style)
 
-    for index, root in enumerate(flow_map.roots):
-        if index:
+    for node in flow_map.nodes:
+        level = depth[node]
+        width_here = column_width[level]
+        label_width = max(width_here - 4, 0)
+        label_text = _clip_map_text(raw_labels[node], label_width)
+        pad = max(label_width - len(label_text), 0)
+        lane = lanes[node]
+        icon = FLOW_NODE_ICONS.get(lane.kind, "•")
+        icon_style = (f"class:map.{lane.kind}"
+                      if lane.kind in FLOW_NODE_ICONS else "class:name")
+        put_parts(positions[node], column_x[level], [
+            ("class:dim", "["),
+            (icon_style, icon),
+            ("class:dim", " "),
+            ("class:name", label_text),
+            ("class:dim", " " * pad + "]"),
+        ])
+
+    for row in canvas:
+        end = len(row)
+        while end and row[end - 1][0] == " ":
+            end -= 1
+        if not end:
             lines.append([])
-        render_node(root, "")
+            continue
+        fragments: StyleAndTextTuples = []
+        for char, style in row[:end]:
+            if fragments and fragments[-1][0] == style:
+                fragments[-1] = (style, fragments[-1][1] + char)
+            else:
+                fragments.append((style, char))
+        lines.append(fragments)
 
     if flow_map.cross:
         lines.append([])
         lines.append([("class:title", " Cross-links")])
+        cross_width = max(diagram_width, width)
         for edge in flow_map.cross:
-            pair = _clip_map_text(
-                f"  {lanes[edge.a].label}  ↔  {lanes[edge.b].label}", width,
-            )
-            lines.append([("class:name", pair)])
-            if edge.a_to_b:
-                lines.append([("class:dim", _clip_map_text(
-                    f"      → {format_flow_counts(edge.a_to_b)}", width))])
-            if edge.b_to_a:
-                lines.append([("class:dim", _clip_map_text(
-                    f"      ← {format_flow_counts(edge.b_to_a)}", width))])
+            pair = f"  {lanes[edge.a].label}  ↔  {lanes[edge.b].label}"
+            lines.append([("class:name", _clip_map_text(pair, cross_width))])
+            label = _map_edge_label(edge, edge.a, edge.b)
+            if label:
+                lines.append([("class:map.label",
+                               _clip_map_text("      " + label, cross_width))])
     return lines
 
 
@@ -1546,6 +1718,7 @@ class TraceViewer:
         self.flow_top = 0
         self.flow_map = False
         self.flow_map_top = 0
+        self.flow_map_left = 0
         self._flow_map_cache_key = None
         self._flow_map_cache_lines: list[StyleAndTextTuples] = []
         self.object_rows: list[int] = []
@@ -2070,7 +2243,7 @@ class TraceViewer:
         if self.replay_active:
             return [("", " replay:  Space pause/play   +/- speed   P exit   ? guide   q quit")]
         if self.view == "flow" and self.flow_map:
-            return [("", " Flow map  j/k scroll  g/G  M sequence  Space replay  ? guide  q quit")]
+            return [("", " Flow map  j/k scroll  h/l pan  g/G  P replay  M sequence  ? guide  q quit")]
         view_keys = {
             "flow": "j/k step  h/l or [ ] lifeline  f only it" + (" (on)" if self.flow_focus else "")
                     + "  n/N changes  C only changes" + (" (on)" if self.flow_changes_only else "")
@@ -2608,14 +2781,15 @@ class TraceViewer:
                 "previous attribute change; C changes only; Enter opens the step. "
                 "▸ marks the selected row; M opens the component map.")
         heading("Component map")
-        raw("", "Press M in Flow for a flat architecture map. Each box is a component; "
-                "branches connect the strongest links, and labels count calls, resumes, yields "
-                "and returns in each direction (↓ parent to child, ↑ child to parent). "
-                "Each box shows the component kind, its internal events, and its outgoing/"
-                "incoming interaction counts. Extra links that would create a cycle are "
-                "listed under Cross-links.")
+        raw("", "Press M in Flow for a left-to-right architecture map. Each box is a "
+                "component (icon and name); arrows connect linked components, and their labels "
+                "count calls, resumes, yields, returns, unwinds and raises in each direction. "
+                "→ means parent to child and ← child to parent. Labels use short codes: "
+                "c call, r resume, y yield, t return, u unwind, e raise; the map shows the "
+                "icon and code legends at the top.")
         raw("", "The map uses the currently visible Flow rows, so filters, suppression, focus "
-                "and replay shape it too. j/k scroll, g/G jumps to the ends, M returns to the sequence.")
+                "and replay shape it too. Extra links that would create a cycle are listed under "
+                "Cross-links. j/k scroll, h/l pan, g/G jumps to the ends, M returns to the sequence.")
         heading("Replaying a trace")
         raw("", "In Steps or Flow, P starts a replay from the selected row; Space also starts "
                 "it. Space pauses and resumes, + / - change speed, and P stops replay. While "
@@ -4436,10 +4610,15 @@ class TraceViewer:
     def _flow_map_pane(self) -> StyleAndTextTuples:
         lines = self._flow_map_lines()
         height = max(self._body_height(), 1)
+        width = max(self._size().columns, 1)
+        max_width = max(
+            (sum(len(text) for _, text in line) for line in lines), default=0,
+        )
         self.flow_map_top = max(0, min(self.flow_map_top, len(lines) - height))
+        self.flow_map_left = max(0, min(self.flow_map_left, max_width - width))
         out: StyleAndTextTuples = []
         for line in lines[self.flow_map_top:self.flow_map_top + height]:
-            out.extend(line)
+            out.extend(_slice_styled_text(line, self.flow_map_left, width))
             out.append(("", "\n"))
         return out
 
@@ -5482,6 +5661,7 @@ class TraceViewer:
             self.flow_map = not self.flow_map
             if self.flow_map:
                 self.flow_map_top = 0
+                self.flow_map_left = 0
                 self.message = "Flow map: components and aggregated interactions."
             else:
                 self.message = "Flow sequence."
@@ -5556,6 +5736,18 @@ class TraceViewer:
             if self.flow_ids:
                 self._goto_event(self.flow_ids[self.flow_cursor])
                 self.view = "steps"
+
+        @fl.add("h", filter=map_mode)
+        @fl.add("left", filter=map_mode)
+        def _(event):
+            self.flow_map_left = max(self.flow_map_left - 8, 0)
+            event.app.invalidate()
+
+        @fl.add("l", filter=map_mode)
+        @fl.add("right", filter=map_mode)
+        def _(event):
+            self.flow_map_left += 8
+            event.app.invalidate()
 
         # -- objects
         ob = per_view["objects"]

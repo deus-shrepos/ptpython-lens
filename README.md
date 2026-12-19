@@ -8,7 +8,7 @@ A [ptpython](https://github.com/prompt-toolkit/ptpython) configuration that turn
 - **F5 floating live window** — stacks, heap types, sockets, coroutines and open files.
 - **F7 trace viewer** — summary, tree, steps, flow, objects, timeline, profile, source heat map, memory, flame, OS audit/syscalls and native C stacks.
 - **Replay** — play the recorded Steps/Flow sequence with Flow growing historically up to the current event.
-- **Flow map** — switch Flow to a flat architecture-style map of components and aggregated interactions.
+- **Flow map** — switch Flow to a left-to-right architecture-style map of components and aggregated interactions.
 - **F8 recording modes** — off / next command / every command, with event and low-overhead sampling modes.
 - **F9 exception explorer** with cross-links to the recorded trace.
 - **Focused debugging** — watchpoints, tracepoints, stop conditions, library focus, suppression and library stubs.
@@ -63,7 +63,7 @@ Config-only installs copy the files ptpython loads; the package install also cre
 | `F9` | Open the last exception |
 | `F2` | ptpython options sidebar |
 | `P` | In Steps/Flow: start/stop replay; `Space` pauses/resumes, `+`/`-` change speed |
-| `M` | In Flow: toggle the component interaction map |
+| `M` | In Flow: toggle the component architecture map |
 | `?` | Viewer guide (scrollable; explains every view and key) |
 | `V` | Viewer view chooser |
 | `S` | Viewer settings for the next recording |
@@ -104,7 +104,7 @@ Views: `1` Summary, `2` Tree, `3` Steps, `4` Flow, `5` Objects, `6` Timeline, `7
 
 In **Steps** or **Flow**, `P` replays from the selected row (and `Space` starts replay too). `Space` pauses/resumes, `+`/`-` change speed, and `P` exits. While replaying, **Flow shows only the history up to the current replay position**, so rows and lifelines appear as the recorded events happen; exiting restores the full Flow. Playback follows recorded timing with a small minimum per step so millisecond traces remain watchable. At the end, `Space` restarts. Replay works on the current trace and on traces loaded from history (`H`).
 
-Press **`M`** in Flow for a flat architecture map: boxes are components, branches connect them, and labels count calls, resumes, yields and returns in each direction (`↓` parent to child, `↑` child to parent). Cycles show their extra interactions under **Cross-links**. The map uses the visible Flow rows, so search filters, suppression, focus and replay all apply. `M` returns to the sequence; `j`/`k` scroll.
+Press **`M`** in Flow for a left-to-right architecture map: each component is an icon box and arrows connect linked components. Labels count calls, resumes, yields, returns, unwinds and raises in each direction (`→` parent to child, `←` child to parent) using short codes (`c` call, `r` resume, `y` yield, `t` return, `u` unwind, `e` raise); both legends are shown at the top. Cycles show their extra interactions under **Cross-links**. The map uses the visible Flow rows, so search filters, suppression, focus and replay all apply. `M` returns to the sequence; `j`/`k` scroll, `h`/`l` pan horizontally.
 
 ## Focused debugging
 

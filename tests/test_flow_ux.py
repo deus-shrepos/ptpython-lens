@@ -53,6 +53,7 @@ def test_flow_guide_has_a_flow_section(record, kernel_ns, viewer, recorder, scre
     assert "P starts a replay" in text
     assert "Component map" in text
     assert "Press M in Flow" in text
+    assert "left-to-right architecture map" in text
 
 
 def test_flow_map_aggregates_components_and_interactions(record, kernel_ns, viewer,
@@ -71,12 +72,18 @@ def test_flow_map_aggregates_components_and_interactions(record, kernel_ns, view
     assert f"{len(flow_map.nodes)} components" in text
     assert f"{len(flow_map.edges)} links" in text
     assert "Kernel().run(main())" in text
-    assert "2 calls" in text
-    assert "↓" in text and "↑" in text
+    assert "→ 2c" in text
+    assert "← 1t" in text
+    assert "→ parent to child" in text
+    assert "labels: c=call" in text
     assert "object" in text and "coroutine" in text
+    root_line = next(line for line in text.splitlines()
+                     if "[▶ Kernel().run(main())]" in line)
+    assert "[◉ Kernel" in root_line
     assert flow_map.tree and not flow_map.cross
     assert "map" in header
     assert "M sequence" in footer
+    assert "h/l pan" in footer
 
 
 def test_flow_map_cycle_keeps_cross_links(viewer):
@@ -119,6 +126,17 @@ def test_flow_map_key_toggles_back_to_sequence(record, kernel_ns, viewer,
         inp.send_text("Mq")
         v.app.run(handle_sigint=False)
     assert v.flow_map is False
+
+
+def test_flow_map_scrolls_horizontally(record, kernel_ns, viewer, recorder,
+                                       screen, monkeypatch):
+    _, trace = record("Kernel().run(main())", kernel_ns)
+    with create_pipe_input() as inp:
+        v = flow_view(viewer, recorder, trace, inp, screen)
+        monkeypatch.setattr(v, "_size", lambda: Size(rows=40, columns=80))
+        inp.send_text("Mllq")
+        v.app.run(handle_sigint=False)
+    assert v.flow_map_left > 0
 
 
 def test_flow_state_pane_names_what_a_suspended_lifeline_waits_for(
