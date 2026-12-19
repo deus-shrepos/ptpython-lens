@@ -51,6 +51,74 @@ def test_flow_guide_has_a_flow_section(record, kernel_ns, viewer, recorder, scre
     assert "turn separator" in text
     assert "Replaying a trace" in text
     assert "P starts a replay" in text
+    assert "Component map" in text
+    assert "Press M in Flow" in text
+
+
+def test_flow_map_aggregates_components_and_interactions(record, kernel_ns, viewer,
+                                                         recorder, screen):
+    _, trace = record("Kernel().run(main())", kernel_ns,
+                      c_calls=True, watchpoints=["task.state"])
+    with create_pipe_input() as inp:
+        v = flow_view(viewer, recorder, trace, inp, screen)
+        v.flow_map = True
+        flow_map = viewer.build_flow_map(v.flow_lanes, v.flow_rows, v.flow_ids)
+        text = "\n".join("".join(part for _, part in line)
+                         for line in v._flow_map_lines())
+        header = "".join(part for _, part in v._header())
+        footer = "".join(part for _, part in v._footer())
+    assert "Flow map" in text
+    assert f"{len(flow_map.nodes)} components" in text
+    assert f"{len(flow_map.edges)} links" in text
+    assert "Kernel().run(main())" in text
+    assert "2 calls" in text
+    assert "↓" in text and "↑" in text
+    assert "object" in text and "coroutine" in text
+    assert flow_map.tree and not flow_map.cross
+    assert "map" in header
+    assert "M sequence" in footer
+
+
+def test_flow_map_cycle_keeps_cross_links(viewer):
+    lanes = [viewer.FlowLane(i, label, "object", i, i)
+             for i, label in enumerate(("A", "B", "C"))]
+    rows = [
+        viewer.FlowRow(0, 0, 1, "call", "", False, False, 0, False),
+        viewer.FlowRow(1, 1, 0, "return", "", True, False, 0, False),
+        viewer.FlowRow(2, 1, 2, "call", "", False, False, 0, False),
+        viewer.FlowRow(3, 2, 1, "return", "", True, False, 0, False),
+        viewer.FlowRow(4, 2, 0, "call", "", False, False, 0, False),
+        viewer.FlowRow(5, 0, 2, "return", "", True, False, 0, False),
+    ]
+    flow_map = viewer.build_flow_map(lanes, rows, range(len(rows)))
+    text = "\n".join("".join(part for _, part in line)
+                     for line in viewer.render_flow_map(flow_map, lanes, 100))
+    assert len(flow_map.edges) == 3
+    assert len(flow_map.tree) == 2
+    assert len(flow_map.cross) == 1
+    assert flow_map.total == 6
+    assert "Cross-links" in text
+    assert "↔" in text
+
+
+def test_flow_map_key_toggles_on(record, kernel_ns, viewer, recorder, screen):
+    _, trace = record("Kernel().run(main())", kernel_ns)
+    with create_pipe_input() as inp:
+        v = flow_view(viewer, recorder, trace, inp, screen)
+        inp.send_text("Mq")
+        v.app.run(handle_sigint=False)
+    assert v.flow_map is True
+
+
+def test_flow_map_key_toggles_back_to_sequence(record, kernel_ns, viewer,
+                                                recorder, screen):
+    _, trace = record("Kernel().run(main())", kernel_ns)
+    with create_pipe_input() as inp:
+        v = flow_view(viewer, recorder, trace, inp, screen)
+        v.flow_map = True
+        inp.send_text("Mq")
+        v.app.run(handle_sigint=False)
+    assert v.flow_map is False
 
 
 def test_flow_state_pane_names_what_a_suspended_lifeline_waits_for(

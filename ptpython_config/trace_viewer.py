@@ -20,7 +20,8 @@ C stacks  Perf samples with CPython-internal/native C call chains (@ key).
 H is trace history, S is settings, V is the view chooser, ? is the
 scrollable guide, v opens the value pager, B/a bookmark or note a step,
 m shows marked steps, : jumps to a step/time, / filters with a regular
-expression, and Ctrl-E links to the exception explorer. In Steps/Flow, P or
+expression, and Ctrl-E links to the exception explorer. In Flow, M switches the
+whole view to an aggregated component interaction map. In Steps/Flow, P or
 Space starts a replay from the selected row; Space pauses/resumes, +/- changes
 speed, P exits, and Flow shows only the history up to the replay position.
 """
@@ -159,6 +160,24 @@ REPLAY_SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
 REPLAY_DEFAULT_SPEED = 1.0
 REPLAY_MIN_DELAY = 0.05
 
+FLOW_KIND_ORDER = ("call", "resume", "yield", "return", "unwind", "raise")
+FLOW_KIND_PLURALS = {
+    "call": "calls",
+    "resume": "resumes",
+    "yield": "yields",
+    "return": "returns",
+    "unwind": "unwinds",
+    "raise": "raises",
+}
+FLOW_NODE_KINDS = {
+    "command": "command",
+    "function": "function",
+    "object": "object",
+    "coroutine": "coroutine",
+    "generator": "generator",
+    "loop": "event loop",
+}
+
 # The short explanations are used both by the `V` chooser and the `?` guide.
 # They are deliberately questions a programmer is likely to ask, not feature
 # names, so the viewer teaches the workflow instead of just listing tabs.
@@ -167,7 +186,7 @@ VIEW_SUMMARIES = {
     "summary": "The whole story: result, time, concurrency, errors and next steps.",
     "tree": "What called what, nested, with total and self time for each call.",
     "steps": "The exact event order; inspect source, values, stack and locals.",
-    "flow": "How control moved between your objects, coroutines and tasks.",
+    "flow": "How control moved between objects, coroutines and tasks; M shows a flat component map.",
     "objects": "Who holds your objects and how each attribute changed.",
     "timeline": "When each task/thread ran, waited, and overlapped with others.",
     "profile": "Which functions spent the most self time; sort and drill in.",
@@ -181,7 +200,7 @@ VIEW_SHORT_KEYS = {
     "summary": "j/k scroll",
     "tree": "j/k  h/l fold  Enter steps",
     "steps": "j/k step  o/u  n/N call  Enter steps  P replay",
-    "flow": "j/k h/l or [ ] f n/N C e r u Enter P replay",
+    "flow": "j/k h/l or [ ] f n/N C e r u Enter P replay M map",
     "objects": "j/k  [ ] attribute  Enter Flow",
     "timeline": "j/k lane  h/l run  Enter steps",
     "profile": "j/k  s sort  Enter tree",
@@ -850,6 +869,43 @@ class FlowRow:
     library: bool = False  # a library-stub row (hidden by default in Flow)
 
 
+@dataclass(slots=True)
+class FlowMapEdge:
+    """Aggregated interactions between two Flow components."""
+
+    a: int
+    b: int
+    a_to_b: dict[str, int]
+    b_to_a: dict[str, int]
+
+    @property
+    def total(self) -> int:
+        return sum(self.a_to_b.values()) + sum(self.b_to_a.values())
+
+    def counts_to(self, src: int, dst: int) -> dict[str, int]:
+        if src == self.a and dst == self.b:
+            return self.a_to_b
+        if src == self.b and dst == self.a:
+            return self.b_to_a
+        return {}
+
+
+@dataclass(slots=True)
+class FlowMap:
+    """Flat component/interaction graph derived from the visible Flow rows."""
+
+    nodes: list[int]
+    edges: list[FlowMapEdge]
+    tree: list[FlowMapEdge]
+    cross: list[FlowMapEdge]
+    roots: list[int]
+    children: dict[int, list[int]]
+    inside: dict[int, int]
+    outgoing: dict[int, int]
+    incoming: dict[int, int]
+    total: int
+
+
 def build_flow(trace: Trace, names: Names, collapse: bool,
                show_library: bool = True, hidden_events=None) -> tuple[list[FlowLane], list[FlowRow]]:
     """Lay each step out as a row between lifelines.
@@ -1003,6 +1059,271 @@ def build_flow(trace: Trace, names: Names, collapse: bool,
         row.library = node.stub
         rows.append(row)
     return lanes, rows
+
+
+def build_flow_map(lanes: list[FlowLane], rows: list[FlowRow],
+                   visible_ids) -> FlowMap:
+    """Collapse visible Flow rows into a flat component interaction graph.
+
+    Components are Flow lifelines. Rows that cross between lifelines become
+    directed interaction counts by kind; internal rows contribute to the
+    component's "inside" count. A maximum spanning tree supplies the map
+    branches and leftover pairs are returned as cross-links, so cycles do not
+    disappear from the overview.
+    """
+    nodes: set[int] = set()
+    inside: dict[int, int] = {}
+    outgoing: dict[int, int] = {}
+    incoming: dict[int, int] = {}
+    directed: dict[tuple[int, int], dict[str, int]] = {}
+
+    for event_index in visible_ids:
+        row = rows[event_index]
+        if row.src >= 0:
+            nodes.add(row.src)
+        if row.dst >= 0:
+            nodes.add(row.dst)
+        if row.src < 0 or row.dst < 0:
+            continue
+        if row.internal or row.src == row.dst:
+            inside[row.src] = inside.get(row.src, 0) + 1
+            continue
+        counts = directed.setdefault((row.src, row.dst), {})
+        counts[row.kind] = counts.get(row.kind, 0) + 1
+        outgoing[row.src] = outgoing.get(row.src, 0) + 1
+        incoming[row.dst] = incoming.get(row.dst, 0) + 1
+
+    edges_by_pair: dict[tuple[int, int], FlowMapEdge] = {}
+    for (src, dst), counts in directed.items():
+        if src == dst:
+            continue
+        a, b = (src, dst) if src < dst else (dst, src)
+        edge = edges_by_pair.get((a, b))
+        if edge is None:
+            edge = FlowMapEdge(a, b, {}, {})
+            edges_by_pair[(a, b)] = edge
+        target = edge.a_to_b if src == a else edge.b_to_a
+        for kind, count in counts.items():
+            target[kind] = target.get(kind, 0) + count
+    edges = list(edges_by_pair.values())
+
+    parent = {node: node for node in nodes}
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(a: int, b: int) -> bool:
+        root_a, root_b = find(a), find(b)
+        if root_a == root_b:
+            return False
+        parent[root_b] = root_a
+        return True
+
+    tree: list[FlowMapEdge] = []
+    cross: list[FlowMapEdge] = []
+    for edge in sorted(edges, key=lambda item: (-item.total, item.a, item.b)):
+        if union(edge.a, edge.b):
+            tree.append(edge)
+        else:
+            cross.append(edge)
+
+    adjacency: dict[int, list[int]] = {node: [] for node in nodes}
+    edge_lookup: dict[tuple[int, int], FlowMapEdge] = {}
+    for edge in tree:
+        adjacency[edge.a].append(edge.b)
+        adjacency[edge.b].append(edge.a)
+        edge_lookup[(edge.a, edge.b)] = edge
+        edge_lookup[(edge.b, edge.a)] = edge
+
+    weights: dict[int, int] = {}
+    for edge in edges:
+        weights[edge.a] = weights.get(edge.a, 0) + edge.total
+        weights[edge.b] = weights.get(edge.b, 0) + edge.total
+
+    roots: list[int] = []
+    seen: set[int] = set()
+    for start in sorted(nodes):
+        if start in seen:
+            continue
+        component: list[int] = []
+        stack = [start]
+        seen.add(start)
+        while stack:
+            node = stack.pop()
+            component.append(node)
+            for neighbor in adjacency[node]:
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    stack.append(neighbor)
+        commands = [node for node in component if lanes[node].kind == "command"]
+        if commands:
+            root = min(commands, key=lambda node: lanes[node].first)
+        else:
+            root = max(
+                component,
+                key=lambda node: (weights.get(node, 0), -lanes[node].first),
+            )
+        roots.append(root)
+    roots.sort(key=lambda node: (0 if lanes[node].kind == "command" else 1,
+                                 lanes[node].first))
+
+    children: dict[int, list[int]] = {node: [] for node in nodes}
+    for root in roots:
+        parent_node = {root: None}
+        order = [root]
+        for node in order:
+            for neighbor in adjacency[node]:
+                if neighbor in parent_node:
+                    continue
+                parent_node[neighbor] = node
+                children[node].append(neighbor)
+                order.append(neighbor)
+        for node in order:
+            children[node].sort(key=lambda child: (
+                -edge_lookup[(node, child)].total,
+                lanes[child].first,
+                lanes[child].label,
+            ))
+
+    return FlowMap(
+        nodes=sorted(nodes),
+        edges=edges,
+        tree=tree,
+        cross=cross,
+        roots=roots,
+        children=children,
+        inside=inside,
+        outgoing=outgoing,
+        incoming=incoming,
+        total=sum(edge.total for edge in edges),
+    )
+
+
+def format_flow_counts(counts: dict[str, int]) -> str:
+    """Format interaction counts, for example "3 calls · 2 resumes"."""
+    parts: list[str] = []
+    for kind in FLOW_KIND_ORDER:
+        count = counts.get(kind, 0)
+        if not count:
+            continue
+        word = kind if count == 1 else FLOW_KIND_PLURALS.get(kind, kind + "s")
+        parts.append(f"{count} {word}")
+    for kind in sorted(counts):
+        if kind in FLOW_KIND_ORDER:
+            continue
+        count = counts[kind]
+        word = kind if count == 1 else kind + "s"
+        parts.append(f"{count} {word}")
+    return " · ".join(parts)
+
+
+def _clip_map_text(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width == 1:
+        return "…"
+    return text[:width - 1] + "…"
+
+
+def render_flow_map(flow_map: FlowMap, lanes: list[FlowLane],
+                    width: int) -> list[StyleAndTextTuples]:
+    """Render an aggregated Flow map as boxes-and-arrows terminal text."""
+    width = max(width, 1)
+    lines: list[StyleAndTextTuples] = [
+        [("class:title", " Flow map"),
+         ("class:dim", _clip_map_text(
+             f"   {len(flow_map.nodes)} components · {len(flow_map.edges)} links · "
+             f"{flow_map.total} interactions", max(width - 9, 0)))],
+        [("class:dim", _clip_map_text(
+            " ↓ parent→child   ↑ child→parent   labels count recorded interactions", width))],
+        [],
+    ]
+    if not flow_map.nodes:
+        lines.append([("class:dim", " No visible components at this position.")])
+        return lines
+
+    tree_lookup: dict[tuple[int, int], FlowMapEdge] = {}
+    for edge in flow_map.tree:
+        tree_lookup[(edge.a, edge.b)] = edge
+        tree_lookup[(edge.b, edge.a)] = edge
+
+    def box_for(node: int, prefix: str) -> list[StyleAndTextTuples]:
+        lane = lanes[node]
+        kind = FLOW_NODE_KINDS.get(lane.kind, lane.kind)
+        stats = (
+            f"{kind} · {flow_map.inside.get(node, 0)} internal · "
+            f"{flow_map.outgoing.get(node, 0)} out · "
+            f"{flow_map.incoming.get(node, 0)} in"
+        )
+        label = lane.label.replace("\n", " ")
+        max_inner = max(4, width - len(prefix) - 2)
+        desired = max(26, len(label) + 2, len(stats) + 2)
+        inner = max(4, min(52, desired, max_inner))
+        label_text = _clip_map_text(label, max(inner - 2, 0))
+        stats_text = _clip_map_text(stats, max(inner - 2, 0))
+        label_pad = max(inner - 1 - len(label_text), 0)
+        stats_pad = max(inner - 1 - len(stats_text), 0)
+        return [
+            [("class:dim", prefix),
+             ("class:dim", "┌" + "─" * inner + "┐")],
+            [("class:dim", prefix), ("class:dim", "│ "),
+             ("class:name", label_text), ("class:dim", " " * label_pad + "│")],
+            [("class:dim", prefix), ("class:dim", "│ "),
+             ("class:dim", stats_text), ("class:dim", " " * stats_pad + "│")],
+            [("class:dim", prefix),
+             ("class:dim", "└" + "─" * inner + "┘")],
+        ]
+
+    def edge_labels(edge: FlowMapEdge, parent: int, child: int) -> list[str]:
+        result: list[str] = []
+        down = edge.counts_to(parent, child)
+        up = edge.counts_to(child, parent)
+        if down:
+            result.append("↓ " + format_flow_counts(down))
+        if up:
+            result.append("↑ " + format_flow_counts(up))
+        return result
+
+    def render_node(node: int, prefix: str) -> None:
+        lines.extend(box_for(node, prefix))
+        children = flow_map.children.get(node, [])
+        for index, child in enumerate(children):
+            last = index == len(children) - 1
+            connector = "└── " if last else "├── "
+            bar = "    " if last else "│   "
+            labels = edge_labels(tree_lookup[(node, child)], node, child)
+            for label_index, label in enumerate(labels):
+                lead = connector if label_index == 0 else bar
+                available = width - len(prefix) - len(lead)
+                text = _clip_map_text(label, max(available, 0))
+                lines.append([("class:dim", prefix + lead), ("class:mark", text)])
+            render_node(child, prefix + bar)
+
+    for index, root in enumerate(flow_map.roots):
+        if index:
+            lines.append([])
+        render_node(root, "")
+
+    if flow_map.cross:
+        lines.append([])
+        lines.append([("class:title", " Cross-links")])
+        for edge in flow_map.cross:
+            pair = _clip_map_text(
+                f"  {lanes[edge.a].label}  ↔  {lanes[edge.b].label}", width,
+            )
+            lines.append([("class:name", pair)])
+            if edge.a_to_b:
+                lines.append([("class:dim", _clip_map_text(
+                    f"      → {format_flow_counts(edge.a_to_b)}", width))])
+            if edge.b_to_a:
+                lines.append([("class:dim", _clip_map_text(
+                    f"      ← {format_flow_counts(edge.b_to_a)}", width))])
+    return lines
 
 
 def rename_trace(trace: Trace, names: Names) -> None:
@@ -1223,6 +1544,10 @@ class TraceViewer:
         self.flow_ids: list[int] = []
         self.flow_cursor = 0
         self.flow_top = 0
+        self.flow_map = False
+        self.flow_map_top = 0
+        self._flow_map_cache_key = None
+        self._flow_map_cache_lines: list[StyleAndTextTuples] = []
         self.object_rows: list[int] = []
         self.object_cursor = 0
         self.object_top = 0
@@ -1601,7 +1926,10 @@ class TraceViewer:
 
     def _create_layout(self) -> Layout:
         single_view = Condition(lambda: self._overlay() or self.view == "summary")
-        flow_view = Condition(lambda: not self._overlay() and self.view == "flow")
+        flow_view = Condition(lambda: not self._overlay() and self.view == "flow"
+                              and not self.flow_map)
+        map_view = Condition(lambda: not self._overlay() and self.view == "flow"
+                             and self.flow_map)
         searching = Condition(lambda: self.searching)
         header = Window(FormattedTextControl(self._header), height=1, style="class:header")
         footer = Window(FormattedTextControl(self._footer), height=1, style="class:footer")
@@ -1633,6 +1961,10 @@ class TraceViewer:
             FormattedTextControl(self._flow_diagram, focusable=True, show_cursor=False),
             wrap_lines=False,
         )
+        self.map_window = Window(
+            FormattedTextControl(self._flow_map_pane, focusable=True, show_cursor=False),
+            wrap_lines=False,
+        )
         flow = HSplit(
             [
                 self.flow_window,
@@ -1651,8 +1983,10 @@ class TraceViewer:
         body = HSplit(
             [
                 ConditionalContainer(single, filter=single_view),
+                ConditionalContainer(self.map_window, filter=map_view),
                 ConditionalContainer(flow, filter=flow_view),
-                ConditionalContainer(VSplit([self.left_window, sep, right]), filter=~single_view & ~flow_view),
+                ConditionalContainer(VSplit([self.left_window, sep, right]),
+                                     filter=~single_view & ~flow_view & ~map_view),
             ]
         )
         return Layout(
@@ -1685,6 +2019,8 @@ class TraceViewer:
         extra: StyleAndTextTuples = []
         if self.trace.sampling is not None:
             extra.append(("class:dim", f"  {self.trace.sampling.count} samples"))
+        if self.view == "flow" and self.flow_map:
+            extra.append(("class:mark", "   map"))
         if self.filter_text:
             extra.append(("", f"   filter: '{self.filter_text}'"))
         if self.kind_filter:
@@ -1733,6 +2069,8 @@ class TraceViewer:
             return [("", " j/k scroll   y copy via terminal clipboard   v/Esc close")]
         if self.replay_active:
             return [("", " replay:  Space pause/play   +/- speed   P exit   ? guide   q quit")]
+        if self.view == "flow" and self.flow_map:
+            return [("", " Flow map  j/k scroll  g/G  M sequence  Space replay  ? guide  q quit")]
         view_keys = {
             "flow": "j/k step  h/l or [ ] lifeline  f only it" + (" (on)" if self.flow_focus else "")
                     + "  n/N changes  C only changes" + (" (on)" if self.flow_changes_only else "")
@@ -1755,6 +2093,8 @@ class TraceViewer:
         full_keys = view_keys
         if self.view in ("steps", "flow"):
             full_keys += "  c s b C calls/lines/bytecode  . , event kind  Space/P replay"
+        if self.view == "flow":
+            full_keys += "  M map" if not self.flow_map else "  M sequence"
         if self.view in ("tree", "steps", "flow", "profile"):
             full_keys += "  x suppress"
         if self.view in ("tree", "steps", "flow", "profile", "source"):
@@ -1780,7 +2120,7 @@ class TraceViewer:
         if self._overlay() or self.view == "summary":
             app.layout.focus(self.single_window)
         elif self.view == "flow":
-            app.layout.focus(self.flow_window)
+            app.layout.focus(self.map_window if self.flow_map else self.flow_window)
         else:
             app.layout.focus(self.left_window)
 
@@ -2266,7 +2606,16 @@ class TraceViewer:
         raw("", "Flow keys: j/k row; h/l or [ ] lifeline; f keep only rows touching the "
                 "selected lifeline; e one lifeline per task vs per coroutine; n/N next/"
                 "previous attribute change; C changes only; Enter opens the step. "
-                "▸ marks the selected row.")
+                "▸ marks the selected row; M opens the component map.")
+        heading("Component map")
+        raw("", "Press M in Flow for a flat architecture map. Each box is a component; "
+                "branches connect the strongest links, and labels count calls, resumes, yields "
+                "and returns in each direction (↓ parent to child, ↑ child to parent). "
+                "Each box shows the component kind, its internal events, and its outgoing/"
+                "incoming interaction counts. Extra links that would create a cycle are "
+                "listed under Cross-links.")
+        raw("", "The map uses the currently visible Flow rows, so filters, suppression, focus "
+                "and replay shape it too. j/k scroll, g/G jumps to the ends, M returns to the sequence.")
         heading("Replaying a trace")
         raw("", "In Steps or Flow, P starts a replay from the selected row; Space also starts "
                 "it. Space pauses and resumes, + / - change speed, and P stops replay. While "
@@ -4072,6 +4421,28 @@ class TraceViewer:
             out.append(("class:dim", "  no steps match\n"))
         return out
 
+    def _flow_map_lines(self) -> list[StyleAndTextTuples]:
+        width = max(self._size().columns, 1)
+        lanes = tuple((lane.pid, lane.label, lane.kind) for lane in self.flow_lanes)
+        key = (tuple(self.flow_ids), lanes, id(self.flow_rows), width)
+        if key == self._flow_map_cache_key:
+            return self._flow_map_cache_lines
+        flow_map = build_flow_map(self.flow_lanes, self.flow_rows, self.flow_ids)
+        lines = render_flow_map(flow_map, self.flow_lanes, width)
+        self._flow_map_cache_key = key
+        self._flow_map_cache_lines = lines
+        return lines
+
+    def _flow_map_pane(self) -> StyleAndTextTuples:
+        lines = self._flow_map_lines()
+        height = max(self._body_height(), 1)
+        self.flow_map_top = max(0, min(self.flow_map_top, len(lines) - height))
+        out: StyleAndTextTuples = []
+        for line in lines[self.flow_map_top:self.flow_map_top + height]:
+            out.extend(line)
+            out.append(("", "\n"))
+        return out
+
     def _flow_message_pane(self) -> StyleAndTextTuples:
         if not self.flow_ids:
             return []
@@ -4386,6 +4757,7 @@ class TraceViewer:
         in_help = Condition(lambda: self.show_help)
         in_views = Condition(lambda: self.show_views)
         replaying = Condition(lambda: self.replay_active)
+        map_mode = Condition(lambda: self.flow_map)
 
         @common.add("j", filter=in_history)
         @common.add("down", filter=in_history)
@@ -5074,6 +5446,47 @@ class TraceViewer:
         fl = per_view["flow"]
         add_list_moves(fl, lambda: self.flow_cursor,
                        lambda v: setattr(self, "flow_cursor", v), lambda: len(self.flow_ids))
+
+        map_moves = {
+            ("j",): 1, ("down",): 1, ("k",): -1, ("up",): -1,
+            (Keys.ScrollDown,): 1, (Keys.ScrollUp,): -1,
+            ("c-d",): "half", ("pagedown",): "half",
+            ("c-u",): "-half", ("pageup",): "-half",
+        }
+        for keys, delta in map_moves.items():
+            @fl.add(*keys, filter=map_mode)
+            def _(event, delta=delta):
+                if delta == "half":
+                    amount = self._body_height() // 2
+                elif delta == "-half":
+                    amount = -(self._body_height() // 2)
+                else:
+                    amount = delta * event.arg
+                self.flow_map_top = max(self.flow_map_top + amount, 0)
+                event.app.invalidate()
+
+        @fl.add("g", filter=map_mode)
+        def _(event):
+            self.flow_map_top = 0
+            event.app.invalidate()
+
+        @fl.add("G", filter=map_mode)
+        def _(event):
+            self.flow_map_top = max(
+                len(self._flow_map_lines()) - self._body_height(), 0,
+            )
+            event.app.invalidate()
+
+        @fl.add("M")
+        def _(event):
+            self.flow_map = not self.flow_map
+            if self.flow_map:
+                self.flow_map_top = 0
+                self.message = "Flow map: components and aggregated interactions."
+            else:
+                self.message = "Flow sequence."
+            self._focus_main(event.app)
+            event.app.invalidate()
 
         @fl.add("space", filter=~replaying)
         def _(event):

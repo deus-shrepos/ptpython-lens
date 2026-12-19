@@ -107,6 +107,10 @@ history. It deep-copies the trace first, then derives views from the model:
 Replay is a viewer-only state: it advances through the current Steps/Flow row
 sequence and supplies an event cutoff to `build_flow`, so Flow has only the
 history that has happened at that position. No new trace data is recorded.
+The Flow map is another viewer-only projection: `build_flow_map` aggregates
+the visible Flow rows into components and interaction counts, then
+`render_flow_map` lays them out as boxes and arrows (maximum spanning tree
+plus cross-links).
 
 `ExceptionViewer` is separate but links to the trace when one was attached to
 the exception. `_debug_loop()` in the adapter handles the cross-navigation.
