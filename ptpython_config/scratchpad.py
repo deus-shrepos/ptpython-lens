@@ -1,7 +1,7 @@
 """A persistent notepad and ASCII sketchpad opened from the REPL with F10.
 
 The pad is a small full-screen prompt_toolkit application.  Notes are edited
-with a normal multiline TextArea; the sketch tab is a keyboard-driven canvas
+with a normal multiline TextArea; the sketch tab is a keyboard and mouse canvas
 with pen, line, box, arrow, text, erase, undo/redo and pan-by-cursor support.
 Both live in one JSON file so a quick architecture sketch and its notes stay
 together.
@@ -25,6 +25,7 @@ from prompt_toolkit.layout import (
     Layout,
     Window,
 )
+from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
@@ -56,6 +57,27 @@ STYLE = Style.from_dict({
     "pad.cursor": "reverse",
 })
 
+HEADER_TITLE = " Lens pad "
+TAB_TEXT = {"notes": " Notes ", "sketch": " Sketch "}
+
+
+class _HeaderControl(FormattedTextControl):
+    def __init__(self, pad: "Scratchpad") -> None:
+        super().__init__(pad._header, focusable=False)
+        self.pad = pad
+
+    def mouse_handler(self, mouse_event):
+        return self.pad._handle_header_mouse(mouse_event)
+
+
+class _SketchControl(FormattedTextControl):
+    def __init__(self, pad: "Scratchpad") -> None:
+        super().__init__(pad._sketch_fragments, focusable=True, show_cursor=False)
+        self.pad = pad
+
+    def mouse_handler(self, mouse_event):
+        return self.pad._handle_mouse(mouse_event)
+
 
 def default_pad_path() -> Path:
     """Where the persistent pad lives for this user."""
@@ -86,7 +108,10 @@ Notes
   Type normally.  Ctrl-S / F5 saves.  F10 saves and closes.  F2 opens Sketch.
 
 Sketch
-  Arrow keys move the cursor; the cursor cell is highlighted.
+  The pen is the starting tool; press v to move without drawing.
+  Arrow keys move the cursor; in pen mode moving also draws.
+  Mouse        Left-drag draws with the current pen/erase/line/box/arrow tool.
+  Click the Notes or Sketch tab to switch views.
   p  pen       Move to draw with the current brush.
   l  line      Space sets the first point; move and Space draws.
   r  box       Two corners, each set with Space.
@@ -125,7 +150,7 @@ class Scratchpad:
         ]
         self.notes_text = ""
         self.view = "notes"
-        self.tool = "select"
+        self.tool = "pen"
         self.brush_index = 0
         self.cursor_x = 0
         self.cursor_y = 0
@@ -135,6 +160,9 @@ class Scratchpad:
         self.undo: list[list[list[str]]] = []
         self.redo: list[list[list[str]]] = []
         self._stroke_open = False
+        self._mouse_held = False
+        self._mouse_last: tuple[int, int] | None = None
+        self._mouse_tool: str | None = None
         self.dirty = False
         self.show_help = False
         self.message = ""
@@ -160,19 +188,16 @@ class Scratchpad:
             focusable=True,
             name="pad-help",
         )
-        self.sketch_window = Window(
-            FormattedTextControl(
-                self._sketch_fragments, focusable=True, show_cursor=False,
-            ),
-            wrap_lines=False,
-        )
+        self.header_control = _HeaderControl(self)
+        self.sketch_control = _SketchControl(self)
+        self.sketch_window = Window(self.sketch_control, wrap_lines=False)
         self._key_bindings = self._create_key_bindings()
         self.app: Application[None] = Application(
             layout=self._create_layout(),
             key_bindings=self._key_bindings,
             style=STYLE,
             full_screen=True,
-            mouse_support=False,
+            mouse_support=True,
             input=input,
             output=output,
         )
@@ -278,6 +303,101 @@ class Scratchpad:
             except Exception:
                 pass
 
+    def _cancel_mouse(self) -> None:
+        self._mouse_held = False
+        self._mouse_last = None
+        self._mouse_tool = None
+
+    def _switch_view(self, view: str) -> None:
+        self.show_help = False
+        self.view = view
+        self.shape_start = None
+        self._stroke_open = False
+        self._cancel_mouse()
+        self._focus_current()
+        self._invalidate()
+
+    def _handle_header_mouse(self, mouse_event):
+        if (mouse_event.event_type != MouseEventType.MOUSE_DOWN
+                or mouse_event.button != MouseButton.LEFT):
+            return NotImplemented
+        x = mouse_event.position.x
+        offset = len(HEADER_TITLE)
+        for name in ("notes", "sketch"):
+            width = len(TAB_TEXT[name])
+            if offset <= x < offset + width:
+                self._switch_view(name)
+                return None
+            offset += width
+        return NotImplemented
+
+    def _mouse_point(self, mouse_event) -> tuple[int, int]:
+        x = self.scroll_x + mouse_event.position.x
+        y = self.scroll_y + mouse_event.position.y
+        return (
+            min(max(x, 0), self.canvas_width - 1),
+            min(max(y, 0), self.canvas_height - 1),
+        )
+
+    def _handle_mouse(self, mouse_event):
+        if self.show_help or self.view != "sketch":
+            return NotImplemented
+        event_type = mouse_event.event_type
+        if event_type == MouseEventType.MOUSE_DOWN:
+            if mouse_event.button != MouseButton.LEFT:
+                return NotImplemented
+            x, y = self._mouse_point(mouse_event)
+            self.app.layout.focus(self.sketch_window)
+            self._cancel_mouse()
+            self._mouse_held = True
+            self._mouse_tool = self.tool
+            self._mouse_last = (x, y)
+            self._set_cursor(x, y)
+            if self.tool in ("pen", "erase"):
+                self._push_undo()
+                self._stroke_open = True
+                self._draw_segment(
+                    self.canvas, (x, y), (x, y),
+                    self._brush_char if self.tool == "pen" else " ",
+                )
+                self.dirty = True
+                self.message = ""
+            elif self.tool in ("line", "box", "arrow"):
+                self.shape_start = (x, y)
+                self._stroke_open = False
+                self.message = "drag to draw; release to finish"
+            self._invalidate()
+            return None
+        if event_type == MouseEventType.MOUSE_MOVE:
+            if not self._mouse_held:
+                return NotImplemented
+            x, y = self._mouse_point(mouse_event)
+            if self._mouse_tool in ("pen", "erase") and self._mouse_last is not None:
+                self._draw_segment(
+                    self.canvas, self._mouse_last, (x, y),
+                    self._brush_char if self._mouse_tool == "pen" else " ",
+                )
+                self.dirty = True
+                self.message = ""
+            self._mouse_last = (x, y)
+            self._set_cursor(x, y)
+            self._invalidate()
+            return None
+        if event_type == MouseEventType.MOUSE_UP:
+            if not self._mouse_held:
+                return NotImplemented
+            x, y = self._mouse_point(mouse_event)
+            self._set_cursor(x, y)
+            if (self._mouse_tool in ("line", "box", "arrow")
+                    and self.shape_start is not None):
+                self._shape_space()
+            elif self._mouse_tool in ("pen", "erase"):
+                self._stroke_open = False
+            self._cancel_mouse()
+            self._invalidate()
+            return None
+        return NotImplemented
+
     # ------------------------------------------------------------------- layout
 
     def _create_layout(self) -> Layout:
@@ -288,8 +408,7 @@ class Scratchpad:
                    self.sketch_window if self.view == "sketch" else self.notes_area)
         return Layout(
             HSplit([
-                Window(FormattedTextControl(self._header), height=1,
-                       style="class:pad.header"),
+                Window(self.header_control, height=1, style="class:pad.header"),
                 HSplit([
                     ConditionalContainer(self.notes_area, filter=notes_view),
                     ConditionalContainer(self.sketch_window, filter=sketch_view),
@@ -304,12 +423,11 @@ class Scratchpad:
         )
 
     def _header(self) -> StyleAndTextTuples:
-        parts: StyleAndTextTuples = [("class:pad.title", " Lens pad ")]
+        parts: StyleAndTextTuples = [("class:pad.title", HEADER_TITLE)]
         for name in ("notes", "sketch"):
-            title = name.capitalize()
             active = self.view == name and not self.show_help
             parts.append(("class:pad.tab.active" if active else "class:pad.tab",
-                          f" {title} "))
+                          TAB_TEXT[name]))
         if self.show_help:
             parts.append(("class:pad.tab.active", " Help "))
         if self.dirty:
@@ -375,6 +493,7 @@ class Scratchpad:
         self.tool = tool
         self.shape_start = None
         self._stroke_open = False
+        self._cancel_mouse()
         self.message = f"{TOOL_NAMES.get(tool, tool)} tool"
 
     def _set_cursor(self, x: int, y: int) -> None:
@@ -419,6 +538,8 @@ class Scratchpad:
     @staticmethod
     def _line_char(dx: int, dy: int) -> str:
         adx, ady = abs(dx), abs(dy)
+        if dx == 0 and dy == 0:
+            return "•"
         if ady == 0:
             return "─"
         if adx == 0:
@@ -527,6 +648,7 @@ class Scratchpad:
         self.canvas = [[" "] * self.canvas_width for _ in range(self.canvas_height)]
         self.shape_start = None
         self._stroke_open = False
+        self._cancel_mouse()
         self.dirty = True
         self.message = "sketch cleared (undo restores it)"
 
@@ -548,6 +670,7 @@ class Scratchpad:
         self.canvas = self.undo.pop()
         self.shape_start = None
         self._stroke_open = False
+        self._cancel_mouse()
         self.dirty = True
         self.message = "undo"
 
@@ -559,6 +682,7 @@ class Scratchpad:
         self.canvas = self.redo.pop()
         self.shape_start = None
         self._stroke_open = False
+        self._cancel_mouse()
         self.dirty = True
         self.message = "redo"
 
@@ -743,6 +867,7 @@ class Scratchpad:
 
         @kb.add("escape", is_global=True, filter=escape_area)
         def _(event):
+            self._cancel_mouse()
             if self.show_help:
                 self.show_help = False
                 self._focus_current()
@@ -757,6 +882,7 @@ class Scratchpad:
 
         @kb.add("f1", is_global=True)
         def _(event):
+            self._cancel_mouse()
             self.show_help = not self.show_help
             if self.show_help:
                 self.help_area.buffer.cursor_position = 0
@@ -765,12 +891,7 @@ class Scratchpad:
 
         @kb.add("f2", is_global=True)
         def _(event):
-            self.show_help = False
-            self.view = "sketch" if self.view == "notes" else "notes"
-            self.shape_start = None
-            self._stroke_open = False
-            self._focus_current()
-            event.app.invalidate()
+            self._switch_view("sketch" if self.view == "notes" else "notes")
 
         @kb.add("f5", is_global=True)
         @kb.add("c-s", is_global=True)

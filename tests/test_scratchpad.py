@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 
+from prompt_toolkit.data_structures import Point
 from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 
 from conftest import load
 
@@ -71,3 +73,42 @@ def test_pad_default_path_honours_environment(monkeypatch, tmp_path):
     expected = tmp_path / "my-pad.json"
     monkeypatch.setenv("PTPYTHON_LENS_PAD_PATH", str(expected))
     assert scratchpad.default_pad_path() == expected
+
+
+def _mouse_event(x, y, event_type):
+    return MouseEvent(
+        position=Point(x=x, y=y),
+        event_type=event_type,
+        button=MouseButton.LEFT,
+        modifiers=frozenset(),
+    )
+
+
+def test_pad_mouse_draws_pen_and_box(tmp_path, screen):
+    scratchpad = load("scratchpad")
+    with create_pipe_input() as inp:
+        pad = scratchpad.Scratchpad(tmp_path / "pad.json", input=inp, output=screen)
+        assert pad.app.mouse_support() is True
+        assert pad.tool == "pen"
+        pad.view = "sketch"
+        control = pad.sketch_control
+        control.mouse_handler(_mouse_event(0, 0, MouseEventType.MOUSE_DOWN))
+        control.mouse_handler(_mouse_event(2, 0, MouseEventType.MOUSE_MOVE))
+        control.mouse_handler(_mouse_event(2, 0, MouseEventType.MOUSE_UP))
+        assert "".join(pad.canvas[0]).startswith("───")
+
+        pad._set_tool("box")
+        control.mouse_handler(_mouse_event(0, 1, MouseEventType.MOUSE_DOWN))
+        control.mouse_handler(_mouse_event(2, 2, MouseEventType.MOUSE_MOVE))
+        control.mouse_handler(_mouse_event(2, 2, MouseEventType.MOUSE_UP))
+        assert "".join(pad.canvas[1]).startswith("┌─┐")
+        assert "".join(pad.canvas[2]).startswith("└─┘")
+
+
+def test_pad_header_click_switches_view(tmp_path, screen):
+    scratchpad = load("scratchpad")
+    with create_pipe_input() as inp:
+        pad = scratchpad.Scratchpad(tmp_path / "pad.json", input=inp, output=screen)
+        x = len(scratchpad.HEADER_TITLE) + len(scratchpad.TAB_TEXT["notes"]) + 1
+        pad.header_control.mouse_handler(_mouse_event(x, 0, MouseEventType.MOUSE_DOWN))
+        assert pad.view == "sketch"

@@ -8,7 +8,8 @@ F9 opens the last exception: chained exceptions, frames, source, locals.
 F5 toggles the floating live runtime window: tabs for full stacks, heap
 types, open sockets, tasks/coroutines and open files, refreshed while open.
 F10 opens a persistent notepad and ASCII sketchpad; Notes are a multiline
-editor, Sketch has pen/line/box/arrow/text tools, undo/redo and pan-by-cursor.
+editor, Sketch has mouse or keyboard pen/line/box/arrow/text tools, undo/redo
+and pan-by-cursor.
 Each command is compiled as "<repl-N>" so tracebacks show its source.
 
 Trace viewer

@@ -93,7 +93,7 @@ The title shows the sample time, update/pause state and close hint. Closing stop
 F10 opens a persistent full-screen pad with two tabs:
 
 - **Notes** — an ordinary multiline text editor. `F5` or `Ctrl-S` saves; `F10` saves and closes.
-- **Sketch** — a keyboard-driven ASCII canvas. Arrow keys move the cursor; tools are `p` pen, `l` line, `r` box, `a` arrow, `t` text, `e` erase and `v` select. `Space` sets and draws line/box/arrow points; `u`/`y` undo/redo; `[`/`]` cycle the pen brush; `Ctrl-L` clears the sketch. `F1` shows the full key guide, `F2` switches Notes/Sketch, and `Esc` cancels a shape or tool.
+- **Sketch** — a keyboard and mouse ASCII canvas. The pen is the starting tool; arrow keys draw with it. Press `v` to move without drawing; tools are `p` pen, `l` line, `r` box, `a` arrow, `t` text, `e` erase and `v` select. `Space` sets and draws line/box/arrow points; `u`/`y` undo/redo; `[`/`]` cycle the pen brush; `Ctrl-L` clears the sketch. **Left-drag draws with the current tool** (pen, erase, line, box or arrow); click the Notes/Sketch tabs to switch views. `F1` shows the full key guide, `F2` switches tabs, and `Esc` cancels a shape or tool.
 
 The canvas is 120×30 cells and follows the cursor when the terminal is smaller. Notes and the canvas are saved together under `%LOCALAPPDATA%\ptpython-lens\pad.json` on Windows or `~/.local/share/ptpython-lens/pad.json` on Linux/WSL. Set `PTPYTHON_LENS_PAD_PATH` to use another file.
 
