@@ -54,6 +54,7 @@ def test_flow_guide_has_a_flow_section(record, kernel_ns, viewer, recorder, scre
     assert "Component map" in text
     assert "Press M in Flow" in text
     assert "left-to-right architecture map" in text
+    assert "state/status" in text
 
 
 def test_flow_map_aggregates_components_and_interactions(record, kernel_ns, viewer,
@@ -77,6 +78,9 @@ def test_flow_map_aggregates_components_and_interactions(record, kernel_ns, view
     assert "→ parent to child" in text
     assert "labels: c=call" in text
     assert "object" in text and "coroutine" in text
+    assert "state at end" in text
+    assert "state=done" in text
+    assert "ready=deque([])" in text
     root_line = next(line for line in text.splitlines()
                      if "[▶ Kernel().run(main())]" in line)
     assert "[◉ Kernel" in root_line
@@ -84,6 +88,26 @@ def test_flow_map_aggregates_components_and_interactions(record, kernel_ns, view
     assert "map" in header
     assert "M sequence" in footer
     assert "h/l pan" in footer
+
+
+def test_flow_map_state_follows_replay_position(record, kernel_ns, viewer,
+                                                recorder, screen):
+    _, trace = record("Kernel().run(main())", kernel_ns,
+                      c_calls=True, watchpoints=["task.state"])
+    with create_pipe_input() as inp:
+        v = flow_view(viewer, recorder, trace, inp, screen)
+        step = next(
+            index for index in range(len(v.trace.events))
+            if "state=running" in v._flow_map_states(index).values()
+        )
+        v.replay_active = True
+        v.replay_ids = [step]
+        v.replay_pos = 0
+        v._apply_filter()
+        text = "\n".join("".join(part for _, part in line)
+                         for line in v._flow_map_lines())
+    assert f"state at step {step + 1}" in text
+    assert "state=running" in text
 
 
 def test_flow_map_cycle_keeps_cross_links(viewer):

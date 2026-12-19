@@ -110,7 +110,8 @@ history that has happened at that position. No new trace data is recorded.
 The Flow map is another viewer-only projection: `build_flow_map` aggregates
 the visible Flow rows into components and interaction counts, then
 `render_flow_map` lays them out left to right as icon boxes and arrows
-(maximum spanning tree plus cross-links).
+(maximum spanning tree plus cross-links). Object state lines come from
+`ObjectStates.state_at` at the trace end, or at the replay cutoff.
 
 `ExceptionViewer` is separate but links to the trace when one was attached to
 the exception. `_debug_loop()` in the adapter handles the cross-navigation.

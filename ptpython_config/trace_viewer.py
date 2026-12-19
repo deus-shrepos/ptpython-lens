@@ -150,6 +150,7 @@ STYLE = Style.from_dict(
         "map.loop": "#5fafaf",
         "map.line": "#5f5f5f",
         "map.label": "#b0b0b0",
+        "map.state": "#d7af5f",
     }
 )
 
@@ -1266,6 +1267,15 @@ def _clip_map_text(text: str, width: int) -> str:
     return text[:width - 1] + "…"
 
 
+def _plain_state_value(value: str) -> str:
+    """Drop quotes around a simple string state value."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        inner = value[1:-1]
+        if "\\" not in inner:
+            return inner
+    return value
+
+
 def _map_edge_label(edge: FlowMapEdge, parent: int, child: int) -> str:
     parts: list[str] = []
     down = edge.counts_to(parent, child)
@@ -1299,20 +1309,24 @@ def _slice_styled_text(parts: StyleAndTextTuples, start: int,
 
 
 def render_flow_map(flow_map: FlowMap, lanes: list[FlowLane],
-                    width: int) -> list[StyleAndTextTuples]:
+                    width: int, states: dict[int, str] | None = None,
+                    state_note: str = "") -> list[StyleAndTextTuples]:
     """Render the component graph as a left-to-right architecture map."""
     width = max(width, 1)
+    state_lines = states or {}
     icon_legend = " ".join(
         f"{FLOW_NODE_ICONS[kind]} {FLOW_NODE_KINDS.get(kind, kind)}"
         for kind in FLOW_NODE_ICONS
     )
+    direction = " → parent to child   ← child to parent"
+    if state_note:
+        direction += f"   {state_note}"
     lines: list[StyleAndTextTuples] = [
         [("class:title", " Flow map"),
          ("class:dim", _clip_map_text(
              f"   {len(flow_map.nodes)} components · {len(flow_map.edges)} links · "
              f"{flow_map.total} interactions", max(width - 9, 0)))],
-        [("class:dim", _clip_map_text(
-            " → parent to child   ← child to parent", width))],
+        [("class:dim", _clip_map_text(direction, width))],
         [("class:dim", _clip_map_text(
             " labels: c=call  r=resume  y=yield  t=return  u=unwind  e=raise", width))],
         [("class:dim", _clip_map_text(" " + icon_legend, width))],
@@ -1329,6 +1343,13 @@ def render_flow_map(flow_map: FlowMap, lanes: list[FlowLane],
         node: min(FLOW_MAP_NODE_WIDTH, len(raw_labels[node]) + 4)
         for node in flow_map.nodes
     }
+    for node in flow_map.nodes:
+        state_text = state_lines.get(node)
+        if state_text:
+            tile_widths[node] = max(
+                tile_widths[node],
+                min(FLOW_MAP_NODE_WIDTH, len(state_text) + 2),
+            )
 
     depth: dict[int, int] = {}
     for root in flow_map.roots:
@@ -1385,7 +1406,10 @@ def render_flow_map(flow_map: FlowMap, lanes: list[FlowLane],
 
     for root in flow_map.roots:
         place(root)
-    height = max(positions.values()) + 1
+    height = max(
+        positions[node] + (2 if state_lines.get(node) else 1)
+        for node in flow_map.nodes
+    )
 
     canvas: list[list[tuple[str, str]]] = [
         [(" ", "") for _ in range(diagram_width)] for _ in range(height)
@@ -1468,6 +1492,15 @@ def render_flow_map(flow_map: FlowMap, lanes: list[FlowLane],
             ("class:name", label_text),
             ("class:dim", " " * pad + "]"),
         ])
+        state_text = state_lines.get(node)
+        if state_text:
+            state_width = max(column_width[level] - 2, 0)
+            put(
+                positions[node] + 1,
+                column_x[level] + 2,
+                _clip_map_text(state_text.replace("\n", " "), state_width),
+                "class:map.state",
+            )
 
     for row in canvas:
         end = len(row)
@@ -2789,7 +2822,10 @@ class TraceViewer:
                 "icon and code legends at the top.")
         raw("", "The map uses the currently visible Flow rows, so filters, suppression, focus "
                 "and replay shape it too. Extra links that would create a cycle are listed under "
-                "Cross-links. j/k scroll, h/l pan, g/G jumps to the ends, M returns to the sequence.")
+                "Cross-links. Object boxes also show a state line: state/status when present, "
+                "otherwise the most recently changed attribute. Outside replay this is the final "
+                "state; during replay it follows the replay position.")
+        raw("", "j/k scroll, h/l pan, g/G jumps to the ends, M returns to the sequence.")
         heading("Replaying a trace")
         raw("", "In Steps or Flow, P starts a replay from the selected row; Space also starts "
                 "it. Space pauses and resumes, + / - change speed, and P stops replay. While "
@@ -4595,14 +4631,55 @@ class TraceViewer:
             out.append(("class:dim", "  no steps match\n"))
         return out
 
+    def _flow_map_state(self, pid: int, step: int) -> str:
+        state = self.object_states.state_at(pid, step)
+        if not state:
+            return ""
+        for attr in ("state", "status"):
+            if attr in state:
+                return f"{attr}={_plain_state_value(state[attr])}"
+        recent: dict[str, int] = {}
+        for change in self.object_states.by_part.get(pid, ()):
+            if change.event > step:
+                break
+            if change.attr in state and not change.attr.startswith("_"):
+                recent[change.attr] = change.event
+        if not recent:
+            return ""
+        attr = max(recent, key=lambda name: (recent[name], name))
+        return f"{attr}={_plain_state_value(state[attr])}"
+
+    def _flow_map_states(self, step: int) -> dict[int, str]:
+        if step < 0:
+            return {}
+        states: dict[int, str] = {}
+        for index, lane in enumerate(self.flow_lanes):
+            if lane.pid < 0 or lane.pid >= len(self.trace.participants):
+                continue
+            if self.trace.participants[lane.pid].kind != "object":
+                continue
+            text = self._flow_map_state(lane.pid, step)
+            if text:
+                states[index] = text
+        return states
+
     def _flow_map_lines(self) -> list[StyleAndTextTuples]:
         width = max(self._size().columns, 1)
         lanes = tuple((lane.pid, lane.label, lane.kind) for lane in self.flow_lanes)
-        key = (tuple(self.flow_ids), lanes, id(self.flow_rows), width)
+        cutoff = self._replay_cutoff()
+        state_step = cutoff if cutoff is not None else len(self.trace.events) - 1
+        key = (tuple(self.flow_ids), lanes, id(self.flow_rows), width, state_step)
         if key == self._flow_map_cache_key:
             return self._flow_map_cache_lines
         flow_map = build_flow_map(self.flow_lanes, self.flow_rows, self.flow_ids)
-        lines = render_flow_map(flow_map, self.flow_lanes, width)
+        states = self._flow_map_states(state_step)
+        state_note = ""
+        if states:
+            state_note = (f"state at step {state_step + 1}"
+                          if cutoff is not None else "state at end")
+        lines = render_flow_map(
+            flow_map, self.flow_lanes, width, states=states, state_note=state_note,
+        )
         self._flow_map_cache_key = key
         self._flow_map_cache_lines = lines
         return lines
