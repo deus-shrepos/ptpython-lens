@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 
-from prompt_toolkit.data_structures import Point
+from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+from prompt_toolkit.output.vt100 import Vt100_Output
 
 from conftest import load
 
@@ -75,11 +77,11 @@ def test_pad_default_path_honours_environment(monkeypatch, tmp_path):
     assert scratchpad.default_pad_path() == expected
 
 
-def _mouse_event(x, y, event_type):
+def _mouse_event(x, y, event_type, button=MouseButton.LEFT):
     return MouseEvent(
         position=Point(x=x, y=y),
         event_type=event_type,
-        button=MouseButton.LEFT,
+        button=button,
         modifiers=frozenset(),
     )
 
@@ -112,3 +114,48 @@ def test_pad_header_click_switches_view(tmp_path, screen):
         x = len(scratchpad.HEADER_TITLE) + len(scratchpad.TAB_TEXT["notes"]) + 1
         pad.header_control.mouse_handler(_mouse_event(x, 0, MouseEventType.MOUSE_DOWN))
         assert pad.view == "sketch"
+
+
+def test_pad_lost_mouse_release_cancels_drawing(tmp_path, screen):
+    scratchpad = load("scratchpad")
+    with create_pipe_input() as inp:
+        pad = scratchpad.Scratchpad(tmp_path / "pad.json", input=inp, output=screen)
+        pad.view = "sketch"
+        control = pad.sketch_control
+        control.mouse_handler(_mouse_event(0, 0, MouseEventType.MOUSE_DOWN))
+        control.mouse_handler(_mouse_event(2, 0, MouseEventType.MOUSE_MOVE))
+        # The release happens outside the sketch, so the next move arrives
+        # without a button.  It must stop the stroke, not draw from the hover.
+        control.mouse_handler(
+            _mouse_event(4, 0, MouseEventType.MOUSE_MOVE, MouseButton.NONE),
+        )
+        assert pad._mouse_held is False
+        row = "".join(pad.canvas[0])
+        assert row.startswith("───")
+        assert row[3:5] == "  "
+        control.mouse_handler(
+            _mouse_event(5, 0, MouseEventType.MOUSE_MOVE, MouseButton.NONE),
+        )
+        assert "".join(pad.canvas[0])[5] == " "
+
+
+def test_pad_renders_rows_as_few_fragments(tmp_path, screen):
+    scratchpad = load("scratchpad")
+    with create_pipe_input() as inp:
+        pad = scratchpad.Scratchpad(tmp_path / "pad.json", input=inp, output=screen)
+        pad.view = "sketch"
+        assert len(pad._sketch_fragments()) < 80
+
+
+def test_pad_uses_button_drag_mouse_tracking():
+    scratchpad = load("scratchpad")
+    buf = io.StringIO()
+    output = Vt100_Output(buf, lambda: Size(rows=40, columns=150), term="xterm")
+    mouse_output = scratchpad._Vt100MouseOutput(output)
+    mouse_output.enable_mouse_support()
+    mouse_output.disable_mouse_support()
+    output.flush()
+    written = buf.getvalue()
+    assert "\x1b[?1002h" in written
+    assert "\x1b[?1003h" not in written
+    assert "\x1b[?1002l" in written

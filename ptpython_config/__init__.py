@@ -10,7 +10,7 @@ object and ``lens`` session the configuration exposes, plus F5 for the
 floating live runtime window.  The CLI entry point is ``ptlens``.
 """
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 __all__ = [
     "__version__", "TraceSession", "TraceSettings", "Tracer", "TraceViewer",

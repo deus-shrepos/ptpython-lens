@@ -1077,7 +1077,8 @@ def configure(repl):
     repl.enable_system_bindings = True  # Meta-! runs a shell command.
     repl.paste_mode = False  # F6 toggles.
     # Off so the terminal's own scrolling and text selection keep working.
-    repl.enable_mouse_support = True
+    # The pad and the trace viewer turn mouse support on only while they run.
+    repl.enable_mouse_support = False
     repl.confirm_exit = False
 
     # Layout and output

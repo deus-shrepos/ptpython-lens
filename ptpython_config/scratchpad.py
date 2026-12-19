@@ -26,6 +26,7 @@ from prompt_toolkit.layout import (
     Window,
 )
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
+from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
@@ -77,6 +78,31 @@ class _SketchControl(FormattedTextControl):
 
     def mouse_handler(self, mouse_event):
         return self.pad._handle_mouse(mouse_event)
+
+
+class _Vt100MouseOutput:
+    """Keep mouse-motion tracking limited to button-down drag.
+
+    prompt_toolkit enables mode 1003 (all mouse motion) by default.  In a
+    drawing pad that means every hover generates an event; 1002 keeps clicks
+    and drags while avoiding that constant background work.
+    """
+
+    def __init__(self, output: Vt100_Output) -> None:
+        self._output = output
+
+    def enable_mouse_support(self) -> None:
+        for sequence in ("\x1b[?1000h", "\x1b[?1002h",
+                         "\x1b[?1015h", "\x1b[?1006h"):
+            self._output.write_raw(sequence)
+
+    def disable_mouse_support(self) -> None:
+        for sequence in ("\x1b[?1000l", "\x1b[?1002l", "\x1b[?1015l",
+                         "\x1b[?1006l", "\x1b[?1003l"):
+            self._output.write_raw(sequence)
+
+    def __getattr__(self, name):
+        return getattr(self._output, name)
 
 
 def default_pad_path() -> Path:
@@ -143,6 +169,8 @@ class Scratchpad:
     def __init__(self, path: str | os.PathLike | None = None,
                  input=None, output=None) -> None:
         self.path = Path(path).expanduser() if path is not None else default_pad_path()
+        if isinstance(output, Vt100_Output):
+            output = _Vt100MouseOutput(output)
         self.canvas_width = CANVAS_WIDTH
         self.canvas_height = CANVAS_HEIGHT
         self.canvas: list[list[str]] = [
@@ -198,6 +226,7 @@ class Scratchpad:
             style=STYLE,
             full_screen=True,
             mouse_support=True,
+            min_redraw_interval=0.02,
             input=input,
             output=output,
         )
@@ -318,6 +347,10 @@ class Scratchpad:
         self._invalidate()
 
     def _handle_header_mouse(self, mouse_event):
+        if mouse_event.event_type in (MouseEventType.MOUSE_UP,
+                                      MouseEventType.MOUSE_MOVE):
+            self._cancel_mouse()
+            return NotImplemented
         if (mouse_event.event_type != MouseEventType.MOUSE_DOWN
                 or mouse_event.button != MouseButton.LEFT):
             return NotImplemented
@@ -370,6 +403,15 @@ class Scratchpad:
             return None
         if event_type == MouseEventType.MOUSE_MOVE:
             if not self._mouse_held:
+                return NotImplemented
+            if mouse_event.button != MouseButton.LEFT:
+                # The release happened outside this window, so the button-up
+                # never reached us.  Stop drawing instead of treating every
+                # later hover as a drag.
+                self.shape_start = None
+                self._stroke_open = False
+                self._cancel_mouse()
+                self._invalidate()
                 return NotImplemented
             x, y = self._mouse_point(mouse_event)
             if self._mouse_tool in ("pen", "erase") and self._mouse_last is not None:
@@ -770,11 +812,17 @@ class Scratchpad:
         end_y = min(self.scroll_y + height, self.canvas_height)
         end_x = min(self.scroll_x + width, self.canvas_width)
         for y in range(self.scroll_y, end_y):
-            row = grid[y]
-            for x in range(self.scroll_x, end_x):
-                style = ("class:pad.cursor"
-                         if x == self.cursor_x and y == self.cursor_y else "")
-                out.append((style, row[x]))
+            text = "".join(grid[y][self.scroll_x:end_x])
+            if (y == self.cursor_y
+                    and self.scroll_x <= self.cursor_x < end_x):
+                index = self.cursor_x - self.scroll_x
+                if index:
+                    out.append(("", text[:index]))
+                out.append(("class:pad.cursor", text[index:index + 1]))
+                if index + 1 < len(text):
+                    out.append(("", text[index + 1:]))
+            else:
+                out.append(("", text))
             out.append(("", "\n"))
         return out
 
