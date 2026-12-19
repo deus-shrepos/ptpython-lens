@@ -25,6 +25,9 @@ REPL, the `ptlens` command, `ptlens shell`, and the pytest plugin.
  ptpython process ── F5 ──▶ LiveInspector ──▶ collect_snapshot()
                                        └────▶ floating Stack / Heap / Sockets /
                                               Coroutines / Files tabs
+
+ ptpython prompt ── F10 ──▶ Scratchpad ──▶ Notes TextArea
+                                      └────▶ 120×30 ASCII sketch canvas
 ```
 
 The live window is deliberately outside the trace pipeline: it measures the
@@ -43,6 +46,7 @@ prompt_toolkit: `ptlens`, tests and the pytest plugin drive it headless.
 | Persistence | `trace_store.py` | Versioned JSON codec, bounded history store, HTML/Markdown export and structural trace diff. |
 | Trace UI | `trace_viewer.py`, `exception_viewer.py` | Prompt_toolkit applications for the recorded trace and the exception chain. They read the trace model; the viewer works on a deep copy so labels and bookmarks do not contaminate history. |
 | Live UI | `trace_live.py` | `collect_snapshot()` and `LiveInspector`. The latter inserts a focusable floating window into ptpython's existing prompt application. |
+| Scratchpad UI | `scratchpad.py` | Standalone persistent notepad and ASCII sketchpad launched by F10; independent of the trace pipeline. |
 | Interfaces | `trace_cli.py`, `trace_shell.py`, `pytest_plugin.py`, `__init__.py` | Argument parser and subcommands, target loading into ptpython, pytest hook, and public imports. |
 | Helpers | `trace_source.py`, `pretty.py` | Syntax colouring and shared human-readable wording. |
 

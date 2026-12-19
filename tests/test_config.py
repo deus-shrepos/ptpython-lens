@@ -88,6 +88,18 @@ def test_vi_mode_is_plain_vi(cfg):
     assert (text, selection) == ("bar", None)
 
 
+def test_pad_key_is_installed(cfg, monkeypatch):
+    monkeypatch.setenv("PTPYTHON_LENS_HISTORY_DIR", "0")
+    namespace: dict = {}
+    with create_pipe_input() as inp:
+        repl = PythonRepl(input=inp, output=DummyOutput(),
+                          get_globals=lambda: namespace, get_locals=lambda: namespace,
+                          color_depth=ColorDepth.DEPTH_24_BIT)
+        run_config(repl, CONFIG)
+        assert getattr(repl, "_lens_pad", None) is not None
+        assert [b for b in repl.extra_key_bindings.bindings if "f10" in str(b.keys)]
+
+
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="tracing needs 3.12+")
 def test_tracing_hooks_record_a_command(cfg, monkeypatch):
     monkeypatch.setenv("PTPYTHON_LENS_HISTORY_DIR", "0")

@@ -7,6 +7,8 @@ Debugging keys
 F9 opens the last exception: chained exceptions, frames, source, locals.
 F5 toggles the floating live runtime window: tabs for full stacks, heap
 types, open sockets, tasks/coroutines and open files, refreshed while open.
+F10 opens a persistent notepad and ASCII sketchpad; Notes are a multiline
+editor, Sketch has pen/line/box/arrow/text tools, undo/redo and pan-by-cursor.
 Each command is compiled as "<repl-N>" so tracebacks show its source.
 
 Trace viewer
@@ -34,7 +36,8 @@ run_entrypoint()). F9 opens the exception chain and links to a trace when
 one is attached. Use `ptlens shell -m module` (or a script/`--call`) to load
 a whole module or program into this enhanced ptpython.
 Files: trace_recorder.py, trace_session.py, trace_store.py,
-trace_sampling.py, trace_live.py and trace_viewer.py next to this config.
+trace_sampling.py, trace_live.py, trace_viewer.py and scratchpad.py next to
+this config.
 
 Editing modes
 -------------
@@ -335,6 +338,8 @@ def _install_status_bar() -> None:
                 result.append(("class:status-toolbar.input-mode", " LIVE "))
             else:
                 result.append(("class:status-toolbar", " [F5] Live "))
+        if getattr(python_input, "_lens_pad", None) is not None:
+            result.append(("class:status-toolbar", " [F10] Pad "))
         return result
 
     get_inputmode_fragments._config_original = original
@@ -1004,6 +1009,30 @@ def _install_live_inspector(repl) -> None:
         live.toggle()
 
 
+def _install_scratchpad(repl) -> None:
+    """Expose the F10 notepad/sketchpad full-screen tool."""
+    if not hasattr(repl, "eval") or getattr(repl, "_lens_pad", None) is not None:
+        return
+    from prompt_toolkit.application import in_terminal
+
+    pad_module = _load_sibling("scratchpad")
+    repl._lens_pad = pad_module
+
+    @repl.add_key_binding("f10")
+    def _(event):
+        async def show() -> None:
+            async with in_terminal():
+                try:
+                    pad = pad_module.Scratchpad(
+                        input=event.app.input, output=event.app.output,
+                    )
+                    await pad.run_async()
+                except Exception as e:  # A pad bug must not break the REPL.
+                    print(f"Pad failed: {type(e).__name__}: {e}")
+
+        event.app.create_background_task(show())
+
+
 def configure(repl):
     # Completion
     repl.complete_while_typing = True
@@ -1037,6 +1066,7 @@ def configure(repl):
     _install_repl_sources(repl)
     _install_exception_explorer(repl)  # F9
     _install_live_inspector(repl)  # F5
+    _install_scratchpad(repl)  # F10
     _install_status_bar()
     set_editing_mode(repl, "Helix")  # "Emacs", "Vi" or "Helix"; F4 cycles.
     repl.cursor_shape_config = "Modal (vi)"  # Bar in insert, block in normal.

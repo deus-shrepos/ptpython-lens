@@ -7,6 +7,7 @@ A [ptpython](https://github.com/prompt-toolkit/ptpython) configuration that turn
 - **Helix editing mode** alongside ptpython's Vi and Emacs modes.
 - **F5 floating live window** — stacks, heap types, sockets, coroutines and open files.
 - **F7 trace viewer** — summary, tree, steps, flow, objects, timeline, profile, source heat map, memory, flame, OS audit/syscalls and native C stacks.
+- **F10 notepad and sketchpad** — persistent multiline notes plus an ASCII drawing canvas with pen, line, box, arrow and text tools.
 - **Replay** — play the recorded Steps/Flow sequence with Flow growing historically up to the current event.
 - **Flow map** — switch Flow to a left-to-right architecture-style map of components and aggregated interactions.
 - **F8 recording modes** — off / next command / every command, with event and low-overhead sampling modes.
@@ -58,6 +59,7 @@ Config-only installs copy the files ptpython loads; the package install also cre
 | --- | --- |
 | `F4` | Cycle Emacs / Vi / Helix |
 | `F5` | Toggle the floating live runtime window |
+| `F10` | Open the notepad / sketchpad |
 | `F7` | Open the last trace |
 | `F8` | Cycle recording: off → next command → every command |
 | `F9` | Open the last exception |
@@ -85,6 +87,15 @@ F5 opens a focusable, floating window inside the prompt. It samples the process 
 `1`–`5` switch tabs, `Tab`/`Shift-Tab` cycle, `j`/`k` scroll, `PgUp`/`PgDn` page, `g`/`G` jump, `r` refreshes, `Space` pauses sampling, and `q`/`Esc`/`F5` closes.
 
 The title shows the sample time, update/pause state and close hint. Closing stops sampling. The main-thread UI cannot repaint while a blocking command is executing; background threads/coroutines still appear as soon as the prompt returns.
+
+## Notepad and sketchpad (F10)
+
+F10 opens a persistent full-screen pad with two tabs:
+
+- **Notes** — an ordinary multiline text editor. `F5` or `Ctrl-S` saves; `F10` saves and closes.
+- **Sketch** — a keyboard-driven ASCII canvas. Arrow keys move the cursor; tools are `p` pen, `l` line, `r` box, `a` arrow, `t` text, `e` erase and `v` select. `Space` sets and draws line/box/arrow points; `u`/`y` undo/redo; `[`/`]` cycle the pen brush; `Ctrl-L` clears the sketch. `F1` shows the full key guide, `F2` switches Notes/Sketch, and `Esc` cancels a shape or tool.
+
+The canvas is 120×30 cells and follows the cursor when the terminal is smaller. Notes and the canvas are saved together under `%LOCALAPPDATA%\ptpython-lens\pad.json` on Windows or `~/.local/share/ptpython-lens/pad.json` on Linux/WSL. Set `PTPYTHON_LENS_PAD_PATH` to use another file.
 
 ## Recording and the trace viewer
 
